@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use smartshare_core::{
-    AppEntry, AppStreamRole, ClipboardContent, ClipboardPayload, MediaAction, NodeConfig,
-    NodeEvent, SmartShareNode,
+    AppEntry, AppStreamRole, CallActionKind, CallState, ClipboardContent, ClipboardPayload,
+    MediaAction, NodeConfig, NodeEvent, RecentAppEntry, SmartShareNode,
 };
 
 async fn spawn_node(name: &str, os: &str, accept_pairs: bool) -> (tempfile::TempDir, SmartShareNode) {
@@ -374,4 +374,119 @@ async fn conn_pool_recovers_after_peer_restart_without_deadlock() {
 
     pc.shutdown();
     restarted.shutdown();
+}
+
+#[tokio::test]
+async fn recent_apps_launch_on_display_and_call_control_roundtrip() {
+    let (_tmp_pc, pc) = spawn_node("PondPC", "linux", true).await;
+    let (_tmp_phone, phone) = spawn_node("Pixel", "android", true).await;
+
+    let mut pc_events = pc.subscribe();
+    let mut phone_events = phone.subscribe();
+
+    let (paired_pc, _) = phone
+        .pair_with(pc.local_addr(), Some(pc.identity().fingerprint.clone()))
+        .await
+        .unwrap();
+    let phone_id = phone.identity().device_id.clone();
+
+    // Responder simulates Android fetching fresh `dumpsys activity recents` via Shizuku.
+    let phone_responder = phone.clone();
+    tokio::spawn(async move {
+        let mut rx = phone_responder.subscribe();
+        while let Ok(ev) = rx.recv().await {
+            if matches!(ev, NodeEvent::RecentAppsRequested { .. }) {
+                phone_responder
+                    .set_local_recent_apps(vec![RecentAppEntry {
+                        package_name: "com.google.android.youtube".into(),
+                        label: "YouTube".into(),
+                        task_id: 3403,
+                        display_id: 0,
+                    }])
+                    .await;
+                break;
+            }
+        }
+    });
+
+    let recents = pc.request_recent_apps(&phone_id).await.unwrap();
+    assert_eq!(recents.len(), 1);
+    assert_eq!(recents[0].package_name, "com.google.android.youtube");
+    assert_eq!(recents[0].task_id, 3403);
+
+    pc.send_launch_on_display(&phone_id, "com.google.android.youtube".into(), 0)
+        .await
+        .unwrap();
+    pc.send_call_action(
+        &phone_id,
+        CallActionKind::Dial {
+            number: "12345".into(),
+        },
+    )
+    .await
+    .unwrap();
+    phone
+        .send_call_event(
+            &paired_pc.device_id,
+            CallState::Ringing,
+            "Alice".into(),
+            "+15550100".into(),
+            1_700_000_000_000,
+        )
+        .await
+        .unwrap();
+
+    let mut saw_launch = false;
+    let mut saw_call_action = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !(saw_launch && saw_call_action) {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), phone_events.recv()).await {
+            match ev {
+                NodeEvent::LaunchAppOnDisplayRequested {
+                    package_name,
+                    display_id,
+                    ..
+                } => {
+                    assert_eq!(package_name, "com.google.android.youtube");
+                    assert_eq!(display_id, 0);
+                    saw_launch = true;
+                }
+                NodeEvent::CallActionReceived { action, .. } => {
+                    assert_eq!(
+                        action,
+                        CallActionKind::Dial {
+                            number: "12345".into()
+                        }
+                    );
+                    saw_call_action = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_launch && saw_call_action);
+
+    let mut saw_call_event = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), pc_events.recv()).await {
+            if let NodeEvent::CallEventReceived {
+                state,
+                caller_name,
+                caller_number,
+                ..
+            } = ev
+            {
+                assert_eq!(state, CallState::Ringing);
+                assert_eq!(caller_name, "Alice");
+                assert_eq!(caller_number, "+15550100");
+                saw_call_event = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_call_event);
+
+    pc.shutdown();
+    phone.shutdown();
 }

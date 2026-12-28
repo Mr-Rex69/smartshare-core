@@ -32,6 +32,32 @@ pub struct AppEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecentAppEntry {
+    pub package_name: String,
+    pub label: String,
+    pub task_id: u32,
+    pub display_id: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CallState {
+    Ringing,
+    Active,
+    Ended,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CallActionKind {
+    Answer,
+    Decline,
+    End,
+    Mute,
+    Dial { number: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NotificationActionKind {
     Dismiss,
@@ -114,6 +140,23 @@ pub enum ControlMessage {
     AppListRequest,
     AppListResponse {
         apps: Vec<AppEntry>,
+    },
+    RecentAppsRequest,
+    RecentAppsResponse {
+        apps: Vec<RecentAppEntry>,
+    },
+    LaunchAppOnDisplay {
+        package_name: String,
+        display_id: u32,
+    },
+    CallEvent {
+        state: CallState,
+        caller_name: String,
+        caller_number: String,
+        timestamp_ms: i64,
+    },
+    CallAction {
+        action: CallActionKind,
     },
     AppStreamRequest {
         session_id: String,

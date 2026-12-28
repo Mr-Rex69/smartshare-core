@@ -20,8 +20,8 @@ pub use identity::{sas_code, DeviceIdentity, PairingUri};
 pub use node::{NodeConfig, NodeEvent, SmartShareNode};
 pub use otp::extract_otp;
 pub use protocol::{
-    AppEntry, AppStreamRole, ControlMessage, DeviceInfo, FileEntryMeta, MediaAction,
-    NotificationActionKind, PROTOCOL_VERSION,
+    AppEntry, AppStreamRole, CallActionKind, CallState, ControlMessage, DeviceInfo, FileEntryMeta,
+    MediaAction, NotificationActionKind, RecentAppEntry, PROTOCOL_VERSION,
 };
 pub use quickshare::{
     QuickShareDeviceType, QuickShareDiscovery, QuickShareEndpointInfo, QuickSharePeer,

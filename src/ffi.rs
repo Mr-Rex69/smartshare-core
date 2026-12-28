@@ -11,7 +11,10 @@ use tokio::sync::broadcast;
 use crate::clipboard::{ClipboardContent, ClipboardPayload};
 use crate::identity::PairingUri;
 use crate::node::{NodeConfig, NodeEvent, SmartShareNode};
-use crate::protocol::{AppEntry, AppStreamRole, MediaAction, NotificationActionKind};
+use crate::protocol::{
+    AppEntry, AppStreamRole, CallActionKind, CallState, MediaAction, NotificationActionKind,
+    RecentAppEntry,
+};
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
@@ -48,6 +51,40 @@ pub struct FfiDiscoveredPeer {
 pub struct FfiAppEntry {
     pub package_name: String,
     pub label: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRecentAppEntry {
+    pub package_name: String,
+    pub label: String,
+    pub task_id: u32,
+    pub display_id: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiCallState {
+    Ringing,
+    Active,
+    Ended,
+}
+
+impl From<FfiCallState> for CallState {
+    fn from(v: FfiCallState) -> Self {
+        match v {
+            FfiCallState::Ringing => Self::Ringing,
+            FfiCallState::Active => Self::Active,
+            FfiCallState::Ended => Self::Ended,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiCallActionKind {
+    Answer,
+    Decline,
+    End,
+    Mute,
+    Dial,
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -163,6 +200,19 @@ pub enum FfiNodeEvent {
         tunnel_id: String,
         from_device_id: String,
         socket_name: String,
+    },
+    RecentAppsRequested {
+        from_device_id: String,
+    },
+    LaunchAppOnDisplayRequested {
+        from_device_id: String,
+        package_name: String,
+        display_id: u32,
+    },
+    CallActionReceived {
+        from_device_id: String,
+        action: FfiCallActionKind,
+        number: Option<String>,
     },
     Error {
         message: String,
@@ -348,10 +398,40 @@ fn convert_event(ev: NodeEvent) -> Option<FfiNodeEvent> {
             from_device_id,
             socket_name,
         }),
+        NodeEvent::RecentAppsRequested { from_device_id } => {
+            Some(FfiNodeEvent::RecentAppsRequested { from_device_id })
+        }
+        NodeEvent::LaunchAppOnDisplayRequested {
+            from_device_id,
+            package_name,
+            display_id,
+        } => Some(FfiNodeEvent::LaunchAppOnDisplayRequested {
+            from_device_id,
+            package_name,
+            display_id,
+        }),
+        NodeEvent::CallActionReceived {
+            from_device_id,
+            action,
+        } => {
+            let (kind, number) = match action {
+                CallActionKind::Answer => (FfiCallActionKind::Answer, None),
+                CallActionKind::Decline => (FfiCallActionKind::Decline, None),
+                CallActionKind::End => (FfiCallActionKind::End, None),
+                CallActionKind::Mute => (FfiCallActionKind::Mute, None),
+                CallActionKind::Dial { number } => (FfiCallActionKind::Dial, Some(number)),
+            };
+            Some(FfiNodeEvent::CallActionReceived {
+                from_device_id,
+                action: kind,
+                number,
+            })
+        }
         NodeEvent::Error(message) => Some(FfiNodeEvent::Error { message }),
         NodeEvent::TransferProgress(_)
         | NodeEvent::TransferCompleted { .. }
         | NodeEvent::NotificationReceived { .. }
+        | NodeEvent::CallEventReceived { .. }
         | NodeEvent::AppListRequested { .. } => None,
     }
 }
@@ -763,6 +843,40 @@ impl SmartShareHandle {
             })
             .collect();
         self.runtime.block_on(node.set_local_apps(mapped));
+        Ok(())
+    }
+
+    pub fn set_local_recent_apps(&self, apps: Vec<FfiRecentAppEntry>) -> Result<(), FfiError> {
+        let node = self.get_node()?;
+        let mapped = apps
+            .into_iter()
+            .map(|a| RecentAppEntry {
+                package_name: a.package_name,
+                label: a.label,
+                task_id: a.task_id,
+                display_id: a.display_id,
+            })
+            .collect();
+        self.runtime.block_on(node.set_local_recent_apps(mapped));
+        Ok(())
+    }
+
+    pub fn send_call_event(
+        &self,
+        device_id: String,
+        state: FfiCallState,
+        caller_name: String,
+        caller_number: String,
+        timestamp_ms: i64,
+    ) -> Result<(), FfiError> {
+        let node = self.get_node()?;
+        self.runtime.block_on(node.send_call_event(
+            &device_id,
+            state.into(),
+            caller_name,
+            caller_number,
+            timestamp_ms,
+        ))?;
         Ok(())
     }
 

@@ -17,9 +17,9 @@ use crate::identity::{
 };
 use crate::otp::extract_otp;
 use crate::protocol::{
-    read_json_frame, write_json_frame, AppEntry, AppStreamRole, ControlMessage, DeviceInfo,
-    MediaAction, NotificationActionKind, StreamPrelude, TransferStreamAck, TransferStreamHeader,
-    PROTOCOL_VERSION,
+    read_json_frame, write_json_frame, AppEntry, AppStreamRole, CallActionKind, CallState,
+    ControlMessage, DeviceInfo, MediaAction, NotificationActionKind, RecentAppEntry, StreamPrelude,
+    TransferStreamAck, TransferStreamHeader, PROTOCOL_VERSION,
 };
 use crate::store::{DeviceStore, PairedDevice};
 use crate::transfer::{
@@ -114,6 +114,26 @@ pub enum NodeEvent {
     AppListRequested {
         from_device_id: String,
     },
+    RecentAppsRequested {
+        from_device_id: String,
+    },
+    LaunchAppOnDisplayRequested {
+        from_device_id: String,
+        package_name: String,
+        display_id: u32,
+    },
+    CallEventReceived {
+        from_device_id: String,
+        from_name: String,
+        state: CallState,
+        caller_name: String,
+        caller_number: String,
+        timestamp_ms: i64,
+    },
+    CallActionReceived {
+        from_device_id: String,
+        action: CallActionKind,
+    },
     AppStreamRequested {
         session_id: String,
         from_device_id: String,
@@ -187,6 +207,8 @@ pub struct SmartShareNode {
     pending_pair_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     pending_transfer_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     local_apps: Arc<RwLock<Vec<AppEntry>>>,
+    local_recent_apps: Arc<RwLock<Vec<RecentAppEntry>>>,
+    recent_apps_waiters: Arc<Mutex<Vec<oneshot::Sender<Vec<RecentAppEntry>>>>>,
     incoming_app_streams: Arc<Mutex<HashMap<(String, String), (SendStream, RecvStream)>>>,
     app_stream_waiters: Arc<Mutex<HashMap<(String, String), oneshot::Sender<(SendStream, RecvStream)>>>>,
     incoming_tunnels: Arc<Mutex<HashMap<String, (SendStream, RecvStream)>>>,
@@ -251,6 +273,8 @@ impl SmartShareNode {
             pending_pair_approvals: Arc::new(Mutex::new(HashMap::new())),
             pending_transfer_approvals: Arc::new(Mutex::new(HashMap::new())),
             local_apps: Arc::new(RwLock::new(Vec::new())),
+            local_recent_apps: Arc::new(RwLock::new(Vec::new())),
+            recent_apps_waiters: Arc::new(Mutex::new(Vec::new())),
             incoming_app_streams: Arc::new(Mutex::new(HashMap::new())),
             app_stream_waiters: Arc::new(Mutex::new(HashMap::new())),
             incoming_tunnels: Arc::new(Mutex::new(HashMap::new())),
@@ -310,6 +334,14 @@ impl SmartShareNode {
 
     pub async fn set_local_apps(&self, apps: Vec<AppEntry>) {
         *self.local_apps.write().await = apps;
+    }
+
+    pub async fn set_local_recent_apps(&self, apps: Vec<RecentAppEntry>) {
+        *self.local_recent_apps.write().await = apps.clone();
+        let waiters: Vec<_> = self.recent_apps_waiters.lock().unwrap().drain(..).collect();
+        for tx in waiters {
+            let _ = tx.send(apps.clone());
+        }
     }
 
     pub async fn device_info(&self) -> DeviceInfo {
@@ -603,6 +635,65 @@ impl SmartShareNode {
                 "Expected AppListResponse, got {other:?}"
             ))),
         }
+    }
+
+    pub async fn request_recent_apps(&self, device_id: &str) -> Result<Vec<RecentAppEntry>> {
+        match self
+            .send_control_and_ack(device_id, ControlMessage::RecentAppsRequest)
+            .await?
+        {
+            ControlMessage::RecentAppsResponse { apps } => Ok(apps),
+            other => Err(SmartShareError::Protocol(format!(
+                "Expected RecentAppsResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn send_launch_on_display(
+        &self,
+        device_id: &str,
+        package_name: String,
+        display_id: u32,
+    ) -> Result<()> {
+        let _ = self
+            .send_control_and_ack(
+                device_id,
+                ControlMessage::LaunchAppOnDisplay {
+                    package_name,
+                    display_id,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn send_call_event(
+        &self,
+        device_id: &str,
+        state: CallState,
+        caller_name: String,
+        caller_number: String,
+        timestamp_ms: i64,
+    ) -> Result<()> {
+        let _ = self
+            .send_control_and_ack(
+                device_id,
+                ControlMessage::CallEvent {
+                    state,
+                    caller_name,
+                    caller_number,
+                    timestamp_ms,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn send_call_action(&self, device_id: &str, action: CallActionKind) -> Result<()> {
+        let _ = self
+            .send_control_and_ack(device_id, ControlMessage::CallAction { action })
+            .await?;
+        Ok(())
     }
 
     /// Requests a Chromebook-style App Stream (or full-screen mirror if `package_name` is `None`)
@@ -1431,6 +1522,56 @@ impl SmartShareNode {
                 let _ = self.events.send(NodeEvent::AppListRequested { from_device_id });
                 let apps = self.local_apps.read().await.clone();
                 write_json_frame(&mut send, &ControlMessage::AppListResponse { apps }).await?;
+            }
+            ControlMessage::RecentAppsRequest => {
+                let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+                let (tx, rx) = oneshot::channel();
+                self.recent_apps_waiters.lock().unwrap().push(tx);
+                let _ = self
+                    .events
+                    .send(NodeEvent::RecentAppsRequested { from_device_id });
+                let apps = match tokio::time::timeout(Duration::from_millis(2200), rx).await {
+                    Ok(Ok(fresh)) => fresh,
+                    _ => self.local_recent_apps.read().await.clone(),
+                };
+                write_json_frame(&mut send, &ControlMessage::RecentAppsResponse { apps }).await?;
+            }
+            ControlMessage::LaunchAppOnDisplay {
+                package_name,
+                display_id,
+            } => {
+                let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::LaunchAppOnDisplayRequested {
+                    from_device_id,
+                    package_name,
+                    display_id,
+                });
+                write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
+            }
+            ControlMessage::CallEvent {
+                state,
+                caller_name,
+                caller_number,
+                timestamp_ms,
+            } => {
+                let (from_device_id, from_name) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::CallEventReceived {
+                    from_device_id,
+                    from_name,
+                    state,
+                    caller_name,
+                    caller_number,
+                    timestamp_ms,
+                });
+                write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
+            }
+            ControlMessage::CallAction { action } => {
+                let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::CallActionReceived {
+                    from_device_id,
+                    action,
+                });
+                write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
             }
             ControlMessage::AppStreamRequest {
                 session_id,
