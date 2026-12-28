@@ -261,6 +261,29 @@ async fn handoff_otp_media_apps_and_raw_tunnel_work_end_to_end() {
     }
     assert!(saw_stream_req);
 
+    // 6. Generic bidirectional SocketTunnel + LaunchScrcpy control flow.
+    let sid2 = pc
+        .launch_scrcpy(&phone_id, "5.2 scid=1234abcd tunnel_forward=true".into())
+        .await
+        .unwrap();
+    assert!(!sid2.is_empty());
+
+    let (tid, mut t_send, mut t_recv) = pc
+        .open_socket_tunnel(&phone_id, "scrcpy_1234abcd")
+        .await
+        .unwrap();
+    let (mut p_send, mut p_recv) = phone
+        .take_socket_tunnel(&tid, Duration::from_secs(3))
+        .await
+        .unwrap();
+    t_send.write_all(b"ctrl-touch").await.unwrap();
+    let mut tbuf = [0u8; 10];
+    p_recv.read_exact(&mut tbuf).await.unwrap();
+    assert_eq!(&tbuf, b"ctrl-touch");
+    p_send.write_all(b"audio-opus").await.unwrap();
+    t_recv.read_exact(&mut tbuf).await.unwrap();
+    assert_eq!(&tbuf, b"audio-opus");
+
     pc.shutdown();
     phone.shutdown();
 }
