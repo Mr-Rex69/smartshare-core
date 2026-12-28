@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
+use std::time::Duration;
+
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use quinn::{crypto::rustls::QuicClientConfig, crypto::rustls::QuicServerConfig, Endpoint};
+use quinn::{crypto::rustls::QuicClientConfig, crypto::rustls::QuicServerConfig, Endpoint, TransportConfig};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
@@ -166,11 +168,22 @@ impl DiscoveryBackend for MdnsDiscovery {
     }
 }
 
+fn build_transport_config() -> Arc<TransportConfig> {
+    let mut cfg = TransportConfig::default();
+    // Keep NAT/Wi-Fi router ARP & forwarding state warm so idle consumer routers don't drop peer packets.
+    cfg.keep_alive_interval(Some(Duration::from_secs(10)));
+    if let Ok(idle) = Duration::from_secs(60).try_into() {
+        cfg.max_idle_timeout(Some(idle));
+    }
+    Arc::new(cfg)
+}
+
 pub fn create_quic_endpoint(identity: &DeviceIdentity, bind_addr: SocketAddr) -> Result<Endpoint> {
     let server_tls = identity.build_server_config()?;
     let quic_server = QuicServerConfig::try_from(server_tls)
         .map_err(|e| SmartShareError::Quic(e.to_string()))?;
-    let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+    let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+    server_cfg.transport_config(build_transport_config());
 
     let endpoint = Endpoint::server(server_cfg, bind_addr)
         .map_err(|e| SmartShareError::Quic(format!("bind {bind_addr} failed: {e}")))?;
@@ -186,7 +199,8 @@ pub async fn connect_quic(
     let client_tls = identity.build_client_config(expected_fingerprint)?;
     let quic_client = QuicClientConfig::try_from(client_tls)
         .map_err(|e| SmartShareError::Quic(e.to_string()))?;
-    let client_cfg = quinn::ClientConfig::new(Arc::new(quic_client));
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_client));
+    client_cfg.transport_config(build_transport_config());
 
     let conn = endpoint
         .connect_with(client_cfg, addr, "smartshare.local")
