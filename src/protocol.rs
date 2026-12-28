@@ -1,0 +1,130 @@
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::clipboard::ClipboardPayload;
+use crate::error::{Result, SmartShareError};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_CONTROL_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB (fits clipboard images)
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub name: String,
+    pub os: String,
+    pub protocol_version: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileEntryMeta {
+    pub index: usize,
+    /// Safe POSIX-style relative path (e.g. "Photos/trip.jpg").
+    pub relative_path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub mime: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlMessage {
+    Hello {
+        device: DeviceInfo,
+    },
+    PairRequest {
+        device: DeviceInfo,
+        sas_code: String,
+    },
+    PairResponse {
+        accepted: bool,
+        device: DeviceInfo,
+        reason: Option<String>,
+    },
+    ClipboardUpdate {
+        payload: ClipboardPayload,
+    },
+    TransferOffer {
+        transfer_id: String,
+        files: Vec<FileEntryMeta>,
+        total_bytes: u64,
+    },
+    TransferDecision {
+        transfer_id: String,
+        accepted: bool,
+        /// Per-file byte offsets the receiver already has staged (enables seamless resume).
+        resume_offsets: Vec<u64>,
+        reason: Option<String>,
+    },
+    Ping {
+        nonce: u64,
+    },
+    Pong {
+        nonce: u64,
+    },
+}
+
+/// First frame on each dedicated binary file-transfer QUIC stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferStreamHeader {
+    pub transfer_id: String,
+    pub file_index: usize,
+    pub relative_path: String,
+    pub total_size: u64,
+    pub resume_offset: u64,
+    pub sha256: String,
+}
+
+/// Final response sent back by the receiver on the file-transfer stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferStreamAck {
+    pub transfer_id: String,
+    pub file_index: usize,
+    pub received_bytes: u64,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+pub async fn write_json_frame<W, T>(writer: &mut W, msg: &T) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let payload = serde_json::to_vec(msg)?;
+    if payload.len() > MAX_CONTROL_FRAME_BYTES {
+        return Err(SmartShareError::Protocol(format!(
+            "Frame exceeds max size ({} > {})",
+            payload.len(),
+            MAX_CONTROL_FRAME_BYTES
+        )));
+    }
+    let len = (payload.len() as u32).to_be_bytes();
+    writer.write_all(&len).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn read_json_frame<R, T>(reader: &mut R) -> Result<T>
+where
+    R: AsyncRead + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_CONTROL_FRAME_BYTES {
+        return Err(SmartShareError::Protocol(format!(
+            "Incoming frame exceeds max size ({len} > {MAX_CONTROL_FRAME_BYTES})"
+        )));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "stream_kind", rename_all = "snake_case")]
+pub enum StreamPrelude {
+    Control,
+    FileTransfer { header: TransferStreamHeader },
+}
