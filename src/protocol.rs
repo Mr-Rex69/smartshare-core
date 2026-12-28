@@ -132,6 +132,13 @@ pub enum ControlMessage {
     AppStreamStop {
         session_id: String,
     },
+    LaunchScrcpy {
+        session_id: String,
+        args: String,
+    },
+    StopScrcpy {
+        session_id: String,
+    },
     Ping {
         nonce: u64,
     },
@@ -205,4 +212,5 @@ pub enum StreamPrelude {
     Control,
     FileTransfer { header: TransferStreamHeader },
     AppStream { session_id: String, role: AppStreamRole },
+    SocketTunnel { tunnel_id: String, socket_name: String },
 }
