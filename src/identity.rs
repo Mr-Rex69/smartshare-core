@@ -94,6 +94,8 @@ impl DeviceIdentity {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()))
     }
 
+    // `ring` is intentionally kept over `aws-lc-rs` for frictionless Android NDK cross-compilation.
+    #[allow(deprecated)]
     pub fn build_server_config(&self) -> Result<rustls::ServerConfig> {
         ensure_crypto_provider();
         let verifier = Arc::new(AcceptAnyClientCert::new());
@@ -105,6 +107,8 @@ impl DeviceIdentity {
         Ok(cfg)
     }
 
+    // `ring` is intentionally kept over `aws-lc-rs` for frictionless Android NDK cross-compilation.
+    #[allow(deprecated)]
     pub fn build_client_config(&self, expected_fingerprint: Option<String>) -> Result<rustls::ClientConfig> {
         ensure_crypto_provider();
         let verifier = Arc::new(FingerprintServerCertVerifier::new(expected_fingerprint));
@@ -118,6 +122,7 @@ impl DeviceIdentity {
     }
 }
 
+#[allow(deprecated)]
 pub fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -245,6 +250,7 @@ struct FingerprintServerCertVerifier {
 }
 
 impl FingerprintServerCertVerifier {
+    #[allow(deprecated)]
     fn new(expected_fingerprint: Option<String>) -> Self {
         Self {
             expected_fingerprint,
@@ -314,6 +320,7 @@ struct AcceptAnyClientCert {
 }
 
 impl AcceptAnyClientCert {
+    #[allow(deprecated)]
     fn new() -> Self {
         Self {
             provider: Arc::new(rustls::crypto::ring::default_provider()),

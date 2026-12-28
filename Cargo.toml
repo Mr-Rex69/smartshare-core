@@ -5,6 +5,20 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Shared Rust core for SmartShare (Android <-> Linux seamless Continuity)"
 
+[features]
+default = []
+uniffi = ["dep:uniffi"]
+uniffi-cli = ["uniffi", "uniffi/cli"]
+
+[lib]
+name = "smartshare_core"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["uniffi-cli"]
+
 [dependencies]
 base64 = "0.22"
 bytes = "1"
@@ -22,6 +36,7 @@ sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time", "net", "signal"] }
 tracing = "0.1"
+uniffi = { version = "0.28", optional = true }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
