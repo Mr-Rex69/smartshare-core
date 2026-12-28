@@ -718,7 +718,7 @@ impl SmartShareHandle {
                     .await
                 {
                     let mut joined = tokio::io::join(&mut q_recv, &mut q_send);
-                    let _ = tokio::io::copy_bidirectional(&mut unix, &mut joined).await;
+                    let _ = tokio::io::copy_bidirectional_with_sizes(&mut unix, &mut joined, 65536, 65536).await;
                     let _ = q_send.finish();
                 }
             });

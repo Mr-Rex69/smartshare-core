@@ -170,6 +170,13 @@ impl DiscoveryBackend for MdnsDiscovery {
 
 fn build_transport_config() -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
+    // BBR resists isolated 2.4 GHz Wi-Fi packet loss without halving congestion window.
+    cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    cfg.initial_rtt(Duration::from_millis(12));
+    cfg.stream_receive_window((4 * 1024 * 1024u32).into());
+    cfg.receive_window((16 * 1024 * 1024u32).into());
+    cfg.send_window(16 * 1024 * 1024);
+    cfg.enable_segmentation_offload(true);
     // Keep NAT/Wi-Fi router ARP & forwarding state warm so idle consumer routers don't drop peer packets.
     cfg.keep_alive_interval(Some(Duration::from_secs(10)));
     if let Ok(idle) = Duration::from_secs(60).try_into() {

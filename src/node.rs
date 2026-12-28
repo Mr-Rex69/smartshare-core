@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use quinn::{Endpoint, RecvStream, SendStream};
-use tokio::sync::{broadcast, oneshot, RwLock};
+use tokio::sync::{broadcast, oneshot, Notify, RwLock};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -31,6 +31,14 @@ use crate::transport::{
 };
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn tunnel_priority_for_seq(seq: u64) -> i32 {
+    match seq {
+        0 => 0,
+        1 => 5,
+        _ => 10,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum NodeEvent {
@@ -181,6 +189,8 @@ pub struct SmartShareNode {
     app_stream_waiters: Arc<Mutex<HashMap<(String, String), oneshot::Sender<(SendStream, RecvStream)>>>>,
     incoming_tunnels: Arc<Mutex<HashMap<String, (SendStream, RecvStream)>>>,
     tunnel_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<(SendStream, RecvStream)>>>>,
+    tunnel_seq_next: Arc<Mutex<HashMap<(String, String), u64>>>,
+    tunnel_seq_notify: Arc<Notify>,
     conn_pool: Arc<RwLock<HashMap<String, quinn::Connection>>>,
     accept_incoming_pairs: Arc<Mutex<bool>>,
     local_addr: SocketAddr,
@@ -243,6 +253,8 @@ impl SmartShareNode {
             app_stream_waiters: Arc::new(Mutex::new(HashMap::new())),
             incoming_tunnels: Arc::new(Mutex::new(HashMap::new())),
             tunnel_waiters: Arc::new(Mutex::new(HashMap::new())),
+            tunnel_seq_next: Arc::new(Mutex::new(HashMap::new())),
+            tunnel_seq_notify: Arc::new(Notify::new()),
             conn_pool: Arc::new(RwLock::new(HashMap::new())),
             accept_incoming_pairs: Arc::new(Mutex::new(config.accept_incoming_pairs)),
             local_addr,
@@ -684,17 +696,30 @@ impl SmartShareNode {
         device_id: &str,
         socket_name: &str,
     ) -> Result<(String, SendStream, RecvStream)> {
+        self.open_socket_tunnel_seq(device_id, socket_name, 0).await
+    }
+
+    /// Opens an ordered generic bidirectional QUIC stream bound to `localabstract:<socket_name>`.
+    /// Stream sequence `seq` hints QUIC priority (0=video, 1=audio, >=2=control) and preserves accept order.
+    pub async fn open_socket_tunnel_seq(
+        &self,
+        device_id: &str,
+        socket_name: &str,
+        seq: u64,
+    ) -> Result<(String, SendStream, RecvStream)> {
         let tunnel_id = Uuid::new_v4().to_string();
         let conn = self.get_or_connect_paired(device_id).await?;
         let (mut send, recv) = conn
             .open_bi()
             .await
             .map_err(|e| SmartShareError::Quic(e.to_string()))?;
+        let _ = send.set_priority(tunnel_priority_for_seq(seq));
         write_json_frame(
             &mut send,
             &StreamPrelude::SocketTunnel {
                 tunnel_id: tunnel_id.clone(),
                 socket_name: socket_name.to_string(),
+                seq,
             },
         )
         .await?;
@@ -940,8 +965,9 @@ impl SmartShareNode {
                     StreamPrelude::SocketTunnel {
                         tunnel_id,
                         socket_name,
+                        seq,
                     } => {
-                        node.handle_socket_tunnel(fp, tunnel_id, socket_name, send, recv)
+                        node.handle_socket_tunnel(fp, tunnel_id, socket_name, seq, send, recv)
                             .await
                     }
                 };
@@ -988,10 +1014,12 @@ impl SmartShareNode {
         peer_fp: String,
         tunnel_id: String,
         socket_name: String,
+        seq: u64,
         send: SendStream,
         recv: RecvStream,
     ) -> Result<()> {
         let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+        let _ = send.set_priority(tunnel_priority_for_seq(seq));
         if let Some(waiter) = self.tunnel_waiters.lock().unwrap().remove(&tunnel_id) {
             let _ = waiter.send((send, recv));
         } else {
@@ -1000,6 +1028,31 @@ impl SmartShareNode {
                 .unwrap()
                 .insert(tunnel_id.clone(), (send, recv));
         }
+
+        // Preserve exact Linux TCP accept order (video -> audio -> control) even if QUIC tasks race.
+        let key = (peer_fp, socket_name.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+        loop {
+            let notified = self.tunnel_seq_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let ready = {
+                let mut guard = self.tunnel_seq_next.lock().unwrap();
+                let next = guard.entry(key.clone()).or_insert(0);
+                if seq == 0 || seq <= *next || tokio::time::Instant::now() >= deadline {
+                    *next = seq.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if ready {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(20), notified).await;
+        }
+        self.tunnel_seq_notify.notify_waiters();
+
         let _ = self.events.send(NodeEvent::SocketTunnelRequested {
             tunnel_id,
             from_device_id,

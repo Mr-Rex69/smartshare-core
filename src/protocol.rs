@@ -212,5 +212,10 @@ pub enum StreamPrelude {
     Control,
     FileTransfer { header: TransferStreamHeader },
     AppStream { session_id: String, role: AppStreamRole },
-    SocketTunnel { tunnel_id: String, socket_name: String },
+    SocketTunnel {
+        tunnel_id: String,
+        socket_name: String,
+        #[serde(default)]
+        seq: u64,
+    },
 }
