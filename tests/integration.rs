@@ -287,3 +287,91 @@ async fn handoff_otp_media_apps_and_raw_tunnel_work_end_to_end() {
     pc.shutdown();
     phone.shutdown();
 }
+
+#[tokio::test]
+async fn conn_pool_recovers_after_peer_restart_without_deadlock() {
+    let (_tmp_pc, pc) = spawn_node("PondPC", "linux", true).await;
+    let (tmp_phone, phone) = spawn_node("Pixel", "android", false).await;
+
+    let uri = pc.pairing_uri(Some(pc.local_addr())).await;
+    let (paired_pc, _) = phone
+        .pair_with(uri.addr, Some(uri.fingerprint.clone()))
+        .await
+        .unwrap();
+
+    // Warm pooled connection from PC -> Phone and Phone -> PC.
+    let phone_dev = pc.paired_devices().await.pop().unwrap();
+    pc.send_ring(&phone_dev.device_id, true).await.unwrap();
+    phone
+        .send_clipboard(
+            &paired_pc.device_id,
+            ClipboardPayload::text("warm".into(), phone.identity().device_id.clone()),
+        )
+        .await
+        .unwrap();
+
+    // Simulate peer restart: shut down phone endpoint and wait for socket release.
+    let phone_addr = phone.local_addr();
+    phone.shutdown();
+    drop(phone);
+
+    let mut restarted = None;
+    for _ in 0..25 {
+        match SmartShareNode::start(NodeConfig {
+            config_dir: tmp_phone.path().join("cfg"),
+            device_name: Some("Pixel".into()),
+            os: "android".into(),
+            bind_addr: phone_addr,
+            receive_dir: Some(tmp_phone.path().join("rx")),
+            enable_mdns: false,
+            accept_incoming_pairs: false,
+        })
+        .await
+        {
+            Ok(n) => {
+                restarted = Some(n);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(60)).await,
+        }
+    }
+    let restarted = restarted.expect("restarted phone should rebind same port cleanly");
+    let mut rx_ev = restarted.subscribe();
+
+    // Must evict the closed pooled conn without deadlocking and complete ring + file send.
+    tokio::time::timeout(
+        Duration::from_secs(6),
+        pc.send_ring(&phone_dev.device_id, false),
+    )
+    .await
+    .expect("send_ring should not deadlock after peer restart")
+    .unwrap();
+
+    let src = tempfile::tempdir().unwrap();
+    let f = src.path().join("after_restart.txt");
+    std::fs::write(&f, b"recovered transfer").unwrap();
+    let tx_id = tokio::time::timeout(
+        Duration::from_secs(6),
+        pc.send_paths(&phone_dev.device_id, std::slice::from_ref(&f)),
+    )
+    .await
+    .expect("send_paths should not deadlock after peer restart")
+    .unwrap();
+    assert!(!tx_id.is_empty());
+
+    let mut received = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(NodeEvent::FileReceived { saved_path, .. })) =
+            tokio::time::timeout(Duration::from_millis(200), rx_ev.recv()).await
+        {
+            assert_eq!(std::fs::read(saved_path).unwrap(), b"recovered transfer");
+            received = true;
+            break;
+        }
+    }
+    assert!(received);
+
+    pc.shutdown();
+    restarted.shutdown();
+}

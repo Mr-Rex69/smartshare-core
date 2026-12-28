@@ -27,7 +27,8 @@ use crate::transfer::{
     TransferProgress,
 };
 use crate::transport::{
-    connect_quic, create_quic_endpoint, DiscoveredPeer, DiscoveryBackend, MdnsDiscovery,
+    addr_priority, connect_quic, connect_quic_with_timeout, create_quic_endpoint,
+    local_primary_ipv4, DiscoveredPeer, DiscoveryBackend, MdnsDiscovery,
 };
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -438,19 +439,53 @@ impl SmartShareNode {
     }
 
     async fn get_or_connect_paired(&self, device_id: &str) -> Result<quinn::Connection> {
-        if let Some(conn) = self.conn_pool.read().await.get(device_id).cloned() {
+        // Bind outside `if let` so the read guard is dropped before any `write().await` in Edition 2021.
+        let cached = self.conn_pool.read().await.get(device_id).cloned();
+        if let Some(conn) = cached {
             if conn.close_reason().is_none() {
                 return Ok(conn);
             }
             self.conn_pool.write().await.remove(device_id);
         }
-        let (addr, fp) = self.resolve_paired_addr(device_id).await?;
-        let conn = connect_quic(&self.endpoint, &self.identity, addr, Some(fp)).await?;
-        self.conn_pool
-            .write()
-            .await
-            .insert(device_id.to_string(), conn.clone());
-        Ok(conn)
+        let (addrs, fp) = self.resolve_paired_addrs(device_id).await?;
+        let per_attempt = if addrs.len() > 1 {
+            Duration::from_millis(2500)
+        } else {
+            Duration::from_secs(5)
+        };
+        let mut last_err = SmartShareError::NotFound(format!("No reachable address for {device_id}"));
+        for addr in addrs {
+            match connect_quic_with_timeout(&self.endpoint, &self.identity, addr, Some(fp.clone()), per_attempt).await {
+                Ok(conn) => {
+                    self.conn_pool
+                        .write()
+                        .await
+                        .insert(device_id.to_string(), conn.clone());
+                    return Ok(conn);
+                }
+                Err(e) => {
+                    debug!(%addr, "Candidate connect failed: {e}");
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn ping_conn(&self, conn: &quinn::Connection, timeout: Duration) -> Result<()> {
+        tokio::time::timeout(timeout, async {
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| SmartShareError::Quic(e.to_string()))?;
+            write_json_frame(&mut send, &StreamPrelude::Control).await?;
+            write_json_frame(&mut send, &ControlMessage::Ping { nonce: 7 }).await?;
+            let _ = send.finish();
+            let _: ControlMessage = read_json_frame(&mut recv).await?;
+            Ok::<_, SmartShareError>(())
+        })
+        .await
+        .map_err(|_| SmartShareError::Quic("Connection health check timed out".into()))?
     }
 
     async fn send_control_and_ack(
@@ -772,7 +807,20 @@ impl SmartShareNode {
     pub async fn send_paths(&self, device_id: &str, paths: &[PathBuf]) -> Result<String> {
         let mut last_err = None;
         for attempt in 0..2 {
-            let conn = self.get_or_connect_paired(device_id).await?;
+            let cached_alive = self
+                .conn_pool
+                .read()
+                .await
+                .get(device_id)
+                .is_some_and(|c| c.close_reason().is_none());
+            let mut conn = self.get_or_connect_paired(device_id).await?;
+            if cached_alive {
+                if let Err(e) = self.ping_conn(&conn, Duration::from_millis(1500)).await {
+                    warn!("Evicting unresponsive pooled connection before transfer ({e})");
+                    self.conn_pool.write().await.remove(device_id);
+                    conn = self.get_or_connect_paired(device_id).await?;
+                }
+            }
             match self.send_paths_over_conn(&conn, paths).await {
                 Ok(tid) => return Ok(tid),
                 Err(e) if attempt == 0 => {
@@ -805,23 +853,31 @@ impl SmartShareNode {
         let (items, total_bytes) = collect_local_items(paths).await?;
         let transfer_id = Uuid::new_v4().to_string();
 
-        let (mut ctrl_send, mut ctrl_recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| SmartShareError::Quic(e.to_string()))?;
+        let (mut ctrl_send, mut ctrl_recv) = tokio::time::timeout(CONTROL_RPC_TIMEOUT, async {
+            let (mut s, r) = conn
+                .open_bi()
+                .await
+                .map_err(|e| SmartShareError::Quic(e.to_string()))?;
+            write_json_frame(&mut s, &StreamPrelude::Control).await?;
+            write_json_frame(
+                &mut s,
+                &ControlMessage::TransferOffer {
+                    transfer_id: transfer_id.clone(),
+                    files: items.iter().map(|i| i.meta.clone()).collect(),
+                    total_bytes,
+                },
+            )
+            .await?;
+            Ok::<_, SmartShareError>((s, r))
+        })
+        .await
+        .map_err(|_| SmartShareError::Quic("TransferOffer send timed out".into()))??;
+        let _ = ctrl_send.finish();
 
-        write_json_frame(&mut ctrl_send, &StreamPrelude::Control).await?;
-        write_json_frame(
-            &mut ctrl_send,
-            &ControlMessage::TransferOffer {
-                transfer_id: transfer_id.clone(),
-                files: items.iter().map(|i| i.meta.clone()).collect(),
-                total_bytes,
-            },
-        )
-        .await?;
-
-        let decision: ControlMessage = read_json_frame(&mut ctrl_recv).await?;
+        let decision: ControlMessage =
+            tokio::time::timeout(APPROVAL_TIMEOUT + Duration::from_secs(5), read_json_frame(&mut ctrl_recv))
+                .await
+                .map_err(|_| SmartShareError::Quic("Timed out waiting for TransferDecision".into()))??;
         let resume_offsets = match decision {
             ControlMessage::TransferDecision {
                 accepted: true,
@@ -877,7 +933,10 @@ impl SmartShareNode {
             .await?;
             let _ = send.finish();
 
-            let ack: TransferStreamAck = read_json_frame(&mut recv).await?;
+            let ack: TransferStreamAck =
+                tokio::time::timeout(Duration::from_secs(15), read_json_frame(&mut recv))
+                    .await
+                    .map_err(|_| SmartShareError::Quic("Timed out waiting for transfer ack".into()))??;
             if !ack.ok {
                 return Err(SmartShareError::Transfer(
                     ack.error.unwrap_or_else(|| "Receiver reported failure".into()),
@@ -894,31 +953,52 @@ impl SmartShareNode {
     }
 
     pub async fn resolve_paired_addr(&self, device_id: &str) -> Result<(SocketAddr, String)> {
-        let store = self.store.read().await;
-        let device = store
-            .state
-            .paired_devices
-            .get(device_id)
-            .ok_or_else(|| SmartShareError::NotPaired(device_id.to_string()))?;
-        let fp = device.fingerprint.clone();
+        let (addrs, fp) = self.resolve_paired_addrs(device_id).await?;
+        let first = addrs
+            .into_iter()
+            .next()
+            .ok_or_else(|| SmartShareError::NotFound(format!("No address for {device_id}")))?;
+        Ok((first, fp))
+    }
 
+    /// Resolves ordered candidate socket addresses for a paired device (mDNS + cached `last_addr`).
+    pub async fn resolve_paired_addrs(&self, device_id: &str) -> Result<(Vec<SocketAddr>, String)> {
+        let (fp, last_addr) = {
+            let store = self.store.read().await;
+            let device = store
+                .state
+                .paired_devices
+                .get(device_id)
+                .ok_or_else(|| SmartShareError::NotPaired(device_id.to_string()))?;
+            (
+                device.fingerprint.clone(),
+                device
+                    .last_addr
+                    .as_deref()
+                    .and_then(|s| s.parse::<SocketAddr>().ok()),
+            )
+        };
+
+        let mut addrs = Vec::new();
         if let Some(peer) = self
             .discovered_peers()
             .into_iter()
             .find(|p| p.fingerprint == fp || p.device_id == device_id)
         {
-            if let Some(addr) = peer.addrs.first().copied() {
-                return Ok((addr, fp));
+            addrs.extend(peer.addrs);
+        }
+        if let Some(last) = last_addr {
+            if !addrs.contains(&last) {
+                addrs.push(last);
             }
         }
-        let addr_str = device
-            .last_addr
-            .as_deref()
-            .ok_or_else(|| SmartShareError::NotFound(format!("No address for {device_id}")))?;
-        let addr = addr_str
-            .parse::<SocketAddr>()
-            .map_err(|e| SmartShareError::NotFound(format!("Invalid cached addr: {e}")))?;
-        Ok((addr, fp))
+        let local_v4 = local_primary_ipv4();
+        addrs.sort_by_key(|a| addr_priority(&a.ip(), local_v4));
+        addrs.dedup();
+        if addrs.is_empty() {
+            return Err(SmartShareError::NotFound(format!("No address for {device_id}")));
+        }
+        Ok((addrs, fp))
     }
 
     pub fn shutdown(&self) {
@@ -1500,14 +1580,8 @@ fn resolve_advertise_addr(bound: SocketAddr) -> SocketAddr {
     if !bound.ip().is_unspecified() {
         return bound;
     }
-    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("10.255.255.254:80").is_ok() {
-            if let Ok(local) = sock.local_addr() {
-                if !local.ip().is_unspecified() {
-                    return SocketAddr::new(local.ip(), bound.port());
-                }
-            }
-        }
+    if let Some(ip) = local_primary_ipv4() {
+        return SocketAddr::new(std::net::IpAddr::V4(ip), bound.port());
     }
     SocketAddr::from(([127, 0, 0, 1], bound.port()))
 }

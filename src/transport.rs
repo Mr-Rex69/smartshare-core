@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use std::time::Duration;
@@ -109,15 +109,15 @@ impl MdnsDiscovery {
                             .unwrap_or("")
                             .to_string();
                         let port = info.get_port();
-                        let addrs: Vec<SocketAddr> = info
+                        let local_v4 = local_primary_ipv4();
+                        let mut addrs: Vec<SocketAddr> = info
                             .get_addresses()
                             .iter()
-                            .filter(|ip| match ip {
-                                IpAddr::V4(v4) => !v4.is_loopback(),
-                                IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unicast_link_local(),
-                            })
+                            .filter(|ip| is_routable_lan_ip(ip))
                             .map(|ip| SocketAddr::new(*ip, port))
                             .collect();
+                        addrs.sort_by_key(|a| addr_priority(&a.ip(), local_v4));
+                        addrs.dedup();
                         if addrs.is_empty() || fp.is_empty() {
                             continue;
                         }
@@ -197,11 +197,74 @@ pub fn create_quic_endpoint(identity: &DeviceIdentity, bind_addr: SocketAddr) ->
     Ok(endpoint)
 }
 
+/// Returns true if an IP is usable for LAN peer-to-peer communication.
+pub fn is_routable_lan_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_unicast_link_local()
+                && !v6.is_multicast()
+        }
+    }
+}
+
+/// Queries the OS routing table for the primary outbound LAN IPv4 (no packets sent).
+pub fn local_primary_ipv4() -> Option<Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("10.255.255.254:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_loopback() => Some(v4),
+        _ => None,
+    }
+}
+
+/// Scores candidate IPs so real LAN subnets beat Docker/virtual bridge interfaces (`172.16.0.0/12`).
+pub fn addr_priority(ip: &IpAddr, local_v4: Option<Ipv4Addr>) -> u8 {
+    match ip {
+        IpAddr::V4(v4) => {
+            if let Some(lv4) = local_v4 {
+                let lo = lv4.octets();
+                let o = v4.octets();
+                if o[0] == lo[0] && o[1] == lo[1] && o[2] == lo[2] {
+                    return 0;
+                }
+                if o[0] == lo[0] && o[1] == lo[1] {
+                    return 1;
+                }
+            }
+            let o = v4.octets();
+            if o[0] == 192 && o[1] == 168 {
+                2
+            } else if o[0] == 10 {
+                3
+            } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+                // Deprioritize common Docker/VM bridge ranges unless they match local_v4 above.
+                5
+            } else {
+                4
+            }
+        }
+        IpAddr::V6(_) => 6,
+    }
+}
+
 pub async fn connect_quic(
     endpoint: &Endpoint,
     identity: &DeviceIdentity,
     addr: SocketAddr,
     expected_fingerprint: Option<String>,
+) -> Result<quinn::Connection> {
+    connect_quic_with_timeout(endpoint, identity, addr, expected_fingerprint, Duration::from_secs(5)).await
+}
+
+pub async fn connect_quic_with_timeout(
+    endpoint: &Endpoint,
+    identity: &DeviceIdentity,
+    addr: SocketAddr,
+    expected_fingerprint: Option<String>,
+    timeout: Duration,
 ) -> Result<quinn::Connection> {
     let client_tls = identity.build_client_config(expected_fingerprint)?;
     let quic_client = QuicClientConfig::try_from(client_tls)
@@ -212,9 +275,29 @@ pub async fn connect_quic(
     let connecting = endpoint
         .connect_with(client_cfg, addr, "smartshare.local")
         .map_err(|e| SmartShareError::Quic(e.to_string()))?;
-    let conn = tokio::time::timeout(Duration::from_secs(5), connecting)
+    let conn = tokio::time::timeout(timeout, connecting)
         .await
         .map_err(|_| SmartShareError::Quic(format!("QUIC connect to {addr} timed out")))?
         .map_err(|e| SmartShareError::Quic(e.to_string()))?;
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addr_priority_prefers_lan_over_docker_bridges() {
+        let local = Some(Ipv4Addr::new(192, 168, 1, 86));
+        let mut ips: Vec<IpAddr> = vec![
+            "fe80::1".parse().unwrap(),
+            "172.17.0.1".parse().unwrap(),
+            "172.18.0.1".parse().unwrap(),
+            "192.168.1.244".parse().unwrap(),
+        ];
+        ips.retain(is_routable_lan_ip);
+        ips.sort_by_key(|ip| addr_priority(ip, local));
+        assert_eq!(ips[0], "192.168.1.244".parse::<IpAddr>().unwrap());
+        assert!(!ips.contains(&"fe80::1".parse::<IpAddr>().unwrap()));
+    }
 }
