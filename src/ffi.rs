@@ -378,7 +378,7 @@ impl FfiAppStream {
         })
     }
 
-    pub fn close(&self) {
+    pub fn finish(&self) {
         self.runtime.block_on(async {
             let mut send = self.send.lock().await;
             let _ = send.finish();
@@ -730,7 +730,7 @@ mod tests {
         pc.runtime.block_on(pc_send.write_all(b"ack")).unwrap();
         assert_eq!(stream.read_chunk(16).unwrap(), b"ack");
 
-        stream.close();
+        stream.finish();
         pc.stop();
         ph.stop();
     }
