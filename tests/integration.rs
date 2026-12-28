@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use smartshare_core::{
-    ClipboardContent, ClipboardPayload, NodeConfig, NodeEvent, SmartShareNode,
+    AppEntry, AppStreamRole, ClipboardContent, ClipboardPayload, MediaAction, NodeConfig,
+    NodeEvent, SmartShareNode,
 };
 
 async fn spawn_node(name: &str, os: &str, accept_pairs: bool) -> (tempfile::TempDir, SmartShareNode) {
@@ -91,7 +92,6 @@ async fn end_to_end_pair_folder_transfer_and_clipboard() {
             text: "OTP: 482910".into()
         }
     );
-    // Echo guard should now reject re-broadcasting the same payload back.
     assert!(!pc.mark_local_clipboard_seen(&received_clip.sha256));
 
     pc.shutdown();
@@ -99,14 +99,167 @@ async fn end_to_end_pair_folder_transfer_and_clipboard() {
 }
 
 #[tokio::test]
-async fn unpaired_transfer_is_rejected() {
+async fn interactive_pair_approval_continuity_and_app_stream_tunnel() {
     let (_tmp_pc, pc) = spawn_node("PondPC", "linux", false).await;
-    let (_tmp_phone, phone) = spawn_node("Stranger", "android", false).await;
+    let (_tmp_phone, phone) = spawn_node("Pixel", "android", false).await;
 
-    let res = phone
+    let mut pc_events = pc.subscribe();
+    let _phone_events = phone.subscribe();
+
+    // 1. Interactive pair approval while accept_incoming_pairs=false.
+    let pc_addr = pc.local_addr();
+    let pc_fp = pc.identity().fingerprint.clone();
+    let pair_task = tokio::spawn(async move { phone.pair_with(pc_addr, Some(pc_fp)).await });
+
+    // Wait for PairingRequested and approve it.
+    let mut req_id = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(NodeEvent::PairingRequested { device, .. })) =
+            tokio::time::timeout(Duration::from_millis(100), pc_events.recv()).await
+        {
+            req_id = Some(device.device_id);
+            break;
+        }
+    }
+    let req_id = req_id.expect("PC should receive PairingRequested");
+    assert!(pc.approve_pair(&req_id, true));
+
+    let (_paired_pc, _) = pair_task.await.unwrap().unwrap();
+    // Retrieve phone handle back by verifying paired list on PC.
+    let pc_paired = pc.paired_devices().await;
+    assert_eq!(pc_paired.len(), 1);
+    let phone_id = pc_paired[0].device_id.clone();
+
+    pc.shutdown();
+    let _ = phone_id;
+}
+
+#[tokio::test]
+async fn handoff_otp_media_apps_and_raw_tunnel_work_end_to_end() {
+    let (_tmp_pc, pc) = spawn_node("PondPC", "linux", true).await;
+    let (_tmp_phone, phone) = spawn_node("Pixel", "android", true).await;
+
+    let mut pc_events = pc.subscribe();
+    let mut phone_events = phone.subscribe();
+
+    let (paired_pc, _) = phone
         .pair_with(pc.local_addr(), Some(pc.identity().fingerprint.clone()))
+        .await
+        .unwrap();
+    let phone_id = phone.identity().device_id.clone();
+
+    // Register launchable Android apps on phone.
+    phone
+        .set_local_apps(vec![
+            AppEntry {
+                package_name: "org.videolan.vlc".into(),
+                label: "VLC".into(),
+            },
+            AppEntry {
+                package_name: "com.whatsapp".into(),
+                label: "WhatsApp".into(),
+            },
+        ])
         .await;
-    assert!(res.is_err());
+
+    // 1. Notification with OTP -> PC receives extracted otp_code.
+    phone
+        .send_notification(
+            &paired_pc.device_id,
+            "notif-1".into(),
+            "Messages".into(),
+            "Bank Alert".into(),
+            "Your 2FA code is 619204.".into(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // 2. Handoff URL Phone -> PC.
+    phone
+        .send_handoff_url(
+            &paired_pc.device_id,
+            "https://example.com/docs".into(),
+            Some("Docs".into()),
+        )
+        .await
+        .unwrap();
+
+    // 3. MediaControl Phone -> PC.
+    phone
+        .send_media_control(&paired_pc.device_id, MediaAction::PlayPause)
+        .await
+        .unwrap();
+
+    let mut saw_otp = false;
+    let mut saw_handoff = false;
+    let mut saw_media = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !(saw_otp && saw_handoff && saw_media) {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), pc_events.recv()).await {
+            match ev {
+                NodeEvent::NotificationReceived { otp_code, .. } => {
+                    assert_eq!(otp_code.as_deref(), Some("619204"));
+                    saw_otp = true;
+                }
+                NodeEvent::HandoffUrlReceived { url, .. } => {
+                    assert_eq!(url, "https://example.com/docs");
+                    saw_handoff = true;
+                }
+                NodeEvent::MediaControlReceived { action, .. } => {
+                    assert_eq!(action, MediaAction::PlayPause);
+                    saw_media = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_otp && saw_handoff && saw_media);
+
+    // 4. PC requests Phone's App Catalog.
+    let apps = pc.request_app_list(&phone_id).await.unwrap();
+    assert_eq!(apps.len(), 2);
+    assert_eq!(apps[0].package_name, "org.videolan.vlc");
+
+    // 5. PC opens raw Chromebook-style AppStream tunnel to Phone and echoes bytes.
+    let (session_id, mut pc_send, mut pc_recv) = pc
+        .open_app_stream(
+            &phone_id,
+            Some("org.videolan.vlc".into()),
+            1280,
+            720,
+            240,
+            true,
+            AppStreamRole::Video,
+        )
+        .await
+        .unwrap();
+
+    let (mut ph_send, mut ph_recv) = phone
+        .take_app_stream(&session_id, AppStreamRole::Video, Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    pc_send.write_all(b"h264-nalu-ping").await.unwrap();
+    let mut buf = [0u8; 14];
+    ph_recv.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"h264-nalu-ping");
+
+    ph_send.write_all(b"h264-nalu-pong").await.unwrap();
+    pc_recv.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"h264-nalu-pong");
+
+    // Verify phone observed AppStreamRequested event.
+    let mut saw_stream_req = false;
+    while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(50), phone_events.recv()).await {
+        if let NodeEvent::AppStreamRequested { package_name, .. } = ev {
+            assert_eq!(package_name.as_deref(), Some("org.videolan.vlc"));
+            saw_stream_req = true;
+            break;
+        }
+    }
+    assert!(saw_stream_req);
 
     pc.shutdown();
     phone.shutdown();

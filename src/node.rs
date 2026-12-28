@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::Utc;
-use quinn::Endpoint;
-use tokio::sync::{broadcast, RwLock};
+use quinn::{Endpoint, RecvStream, SendStream};
+use tokio::sync::{broadcast, oneshot, RwLock};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -14,9 +15,11 @@ use crate::error::{Result, SmartShareError};
 use crate::identity::{
     device_id_from_fingerprint, peer_cert_fingerprint, sas_code, DeviceIdentity, PairingUri,
 };
+use crate::otp::extract_otp;
 use crate::protocol::{
-    read_json_frame, write_json_frame, ControlMessage, DeviceInfo, StreamPrelude,
-    TransferStreamAck, TransferStreamHeader, PROTOCOL_VERSION,
+    read_json_frame, write_json_frame, AppEntry, AppStreamRole, ControlMessage, DeviceInfo,
+    MediaAction, NotificationActionKind, StreamPrelude, TransferStreamAck, TransferStreamHeader,
+    PROTOCOL_VERSION,
 };
 use crate::store::{DeviceStore, PairedDevice};
 use crate::transfer::{
@@ -26,6 +29,8 @@ use crate::transfer::{
 use crate::transport::{
     connect_quic, create_quic_endpoint, DiscoveredPeer, DiscoveryBackend, MdnsDiscovery,
 };
+
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub enum NodeEvent {
@@ -65,6 +70,53 @@ pub enum NodeEvent {
         file_count: usize,
         total_bytes: u64,
     },
+    HandoffUrlReceived {
+        from_device_id: String,
+        from_name: String,
+        url: String,
+        title: Option<String>,
+    },
+    NotificationReceived {
+        from_device_id: String,
+        from_name: String,
+        id: String,
+        app_name: String,
+        title: String,
+        body: String,
+        otp_code: Option<String>,
+        can_reply: bool,
+        timestamp_ms: i64,
+    },
+    NotificationActionReceived {
+        from_device_id: String,
+        id: String,
+        action: NotificationActionKind,
+    },
+    MediaControlReceived {
+        from_device_id: String,
+        action: MediaAction,
+    },
+    RingRequested {
+        from_device_id: String,
+        from_name: String,
+        active: bool,
+    },
+    AppListRequested {
+        from_device_id: String,
+    },
+    AppStreamRequested {
+        session_id: String,
+        from_device_id: String,
+        package_name: Option<String>,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        audio: bool,
+    },
+    AppStreamStopped {
+        session_id: String,
+        from_device_id: String,
+    },
     Error(String),
 }
 
@@ -75,7 +127,7 @@ pub struct NodeConfig {
     pub bind_addr: SocketAddr,
     pub receive_dir: Option<PathBuf>,
     pub enable_mdns: bool,
-    /// If true, incoming PairRequest from unknown devices is auto-accepted (useful in pairing mode / tests).
+    /// If true, incoming PairRequest from unknown devices is auto-accepted when SAS matches.
     pub accept_incoming_pairs: bool,
 }
 
@@ -96,6 +148,7 @@ impl NodeConfig {
 struct PendingTransfer {
     files: HashMap<usize, (String, u64, String)>, // index -> (rel_path, size, sha256)
     from_device_id: String,
+    from_peer_fp: String,
 }
 
 #[derive(Clone)]
@@ -107,6 +160,11 @@ pub struct SmartShareNode {
     echo_guard: Arc<Mutex<EchoGuard>>,
     mdns: Arc<Mutex<Option<MdnsDiscovery>>>,
     pending_transfers: Arc<RwLock<HashMap<String, PendingTransfer>>>,
+    pending_pair_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pending_transfer_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    local_apps: Arc<RwLock<Vec<AppEntry>>>,
+    incoming_app_streams: Arc<Mutex<HashMap<(String, String), (SendStream, RecvStream)>>>,
+    app_stream_waiters: Arc<Mutex<HashMap<(String, String), oneshot::Sender<(SendStream, RecvStream)>>>>,
     accept_incoming_pairs: Arc<Mutex<bool>>,
     local_addr: SocketAddr,
 }
@@ -161,6 +219,11 @@ impl SmartShareNode {
             echo_guard: Arc::new(Mutex::new(EchoGuard::default())),
             mdns: Arc::new(Mutex::new(mdns)),
             pending_transfers: Arc::new(RwLock::new(HashMap::new())),
+            pending_pair_approvals: Arc::new(Mutex::new(HashMap::new())),
+            pending_transfer_approvals: Arc::new(Mutex::new(HashMap::new())),
+            local_apps: Arc::new(RwLock::new(Vec::new())),
+            incoming_app_streams: Arc::new(Mutex::new(HashMap::new())),
+            app_stream_waiters: Arc::new(Mutex::new(HashMap::new())),
             accept_incoming_pairs: Arc::new(Mutex::new(config.accept_incoming_pairs)),
             local_addr,
         };
@@ -190,6 +253,31 @@ impl SmartShareNode {
         *self.accept_incoming_pairs.lock().unwrap() = enabled;
     }
 
+    pub fn approve_pair(&self, device_id: &str, accept: bool) -> bool {
+        if let Some(tx) = self.pending_pair_approvals.lock().unwrap().remove(device_id) {
+            tx.send(accept).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub fn approve_transfer(&self, transfer_id: &str, accept: bool) -> bool {
+        if let Some(tx) = self
+            .pending_transfer_approvals
+            .lock()
+            .unwrap()
+            .remove(transfer_id)
+        {
+            tx.send(accept).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub async fn set_local_apps(&self, apps: Vec<AppEntry>) {
+        *self.local_apps.write().await = apps;
+    }
+
     pub async fn device_info(&self) -> DeviceInfo {
         let store = self.store.read().await;
         DeviceInfo {
@@ -210,12 +298,13 @@ impl SmartShareNode {
 
     pub async fn pairing_uri(&self, advertise_addr: Option<SocketAddr>) -> PairingUri {
         let info = self.device_info().await;
+        let addr = advertise_addr.unwrap_or_else(|| resolve_advertise_addr(self.local_addr));
         PairingUri {
             device_id: info.device_id,
             name: info.name,
             os: info.os,
             fingerprint: self.identity.fingerprint.clone(),
-            addr: advertise_addr.unwrap_or(self.local_addr),
+            addr,
         }
     }
 
@@ -310,12 +399,11 @@ impl SmartShareNode {
         }
     }
 
-    /// Sends a clipboard update to a paired device (text or image) and waits for delivery ack.
-    pub async fn send_clipboard(
+    async fn send_control_and_ack(
         &self,
         device_id: &str,
-        payload: ClipboardPayload,
-    ) -> Result<()> {
+        msg: ControlMessage,
+    ) -> Result<ControlMessage> {
         let (addr, fp) = self.resolve_paired_addr(device_id).await?;
         let conn = connect_quic(&self.endpoint, &self.identity, addr, Some(fp)).await?;
         let (mut send, mut recv) = conn
@@ -323,23 +411,222 @@ impl SmartShareNode {
             .await
             .map_err(|e| SmartShareError::Quic(e.to_string()))?;
         write_json_frame(&mut send, &StreamPrelude::Control).await?;
-        write_json_frame(&mut send, &ControlMessage::ClipboardUpdate { payload }).await?;
+        write_json_frame(&mut send, &msg).await?;
         let _ = send.finish();
-        let _ack: ControlMessage = read_json_frame(&mut recv).await?;
+        read_json_frame(&mut recv).await
+    }
+
+    /// Sends a clipboard update to a paired device (text or image) and waits for delivery ack.
+    pub async fn send_clipboard(
+        &self,
+        device_id: &str,
+        payload: ClipboardPayload,
+    ) -> Result<()> {
+        let _ = self
+            .send_control_and_ack(device_id, ControlMessage::ClipboardUpdate { payload })
+            .await?;
         Ok(())
     }
 
-    /// Sends files and/or folders directly over QUIC with automatic resume negotiation.
-    pub async fn send_paths(
+    pub async fn send_handoff_url(
         &self,
         device_id: &str,
+        url: String,
+        title: Option<String>,
+    ) -> Result<()> {
+        let _ = self
+            .send_control_and_ack(device_id, ControlMessage::HandoffUrl { url, title })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn send_notification(
+        &self,
+        device_id: &str,
+        id: String,
+        app_name: String,
+        title: String,
+        body: String,
+        can_reply: bool,
+    ) -> Result<()> {
+        let otp_code = extract_otp(&title, &body);
+        let msg = ControlMessage::NotificationPush {
+            id,
+            app_name,
+            title,
+            body,
+            otp_code,
+            can_reply,
+            timestamp_ms: Utc::now().timestamp_millis(),
+        };
+        let _ = self.send_control_and_ack(device_id, msg).await?;
+        Ok(())
+    }
+
+    pub async fn send_notification_action(
+        &self,
+        device_id: &str,
+        id: String,
+        action: NotificationActionKind,
+    ) -> Result<()> {
+        let _ = self
+            .send_control_and_ack(device_id, ControlMessage::NotificationAction { id, action })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn send_media_control(&self, device_id: &str, action: MediaAction) -> Result<()> {
+        let _ = self
+            .send_control_and_ack(device_id, ControlMessage::MediaControl { action })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn send_ring(&self, device_id: &str, active: bool) -> Result<()> {
+        let _ = self
+            .send_control_and_ack(device_id, ControlMessage::RingDevice { active })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn request_app_list(&self, device_id: &str) -> Result<Vec<AppEntry>> {
+        match self
+            .send_control_and_ack(device_id, ControlMessage::AppListRequest)
+            .await?
+        {
+            ControlMessage::AppListResponse { apps } => Ok(apps),
+            other => Err(SmartShareError::Protocol(format!(
+                "Expected AppListResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Requests a Chromebook-style App Stream (or full-screen mirror if `package_name` is `None`)
+    /// and returns a dedicated raw bidirectional QUIC stream for low-latency video/audio bytes.
+    pub async fn open_app_stream(
+        &self,
+        device_id: &str,
+        package_name: Option<String>,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        audio: bool,
+        role: AppStreamRole,
+    ) -> Result<(String, SendStream, RecvStream)> {
+        let session_id = Uuid::new_v4().to_string();
+        let (addr, fp) = self.resolve_paired_addr(device_id).await?;
+        let conn = connect_quic(&self.endpoint, &self.identity, addr, Some(fp)).await?;
+
+        let (mut ctrl_send, mut ctrl_recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| SmartShareError::Quic(e.to_string()))?;
+        write_json_frame(&mut ctrl_send, &StreamPrelude::Control).await?;
+        write_json_frame(
+            &mut ctrl_send,
+            &ControlMessage::AppStreamRequest {
+                session_id: session_id.clone(),
+                package_name,
+                width,
+                height,
+                dpi,
+                audio,
+            },
+        )
+        .await?;
+
+        let ready: ControlMessage = read_json_frame(&mut ctrl_recv).await?;
+        match ready {
+            ControlMessage::AppStreamReady {
+                accepted: true, ..
+            } => {}
+            ControlMessage::AppStreamReady {
+                accepted: false,
+                error,
+                ..
+            } => {
+                return Err(SmartShareError::Rejected(
+                    error.unwrap_or_else(|| "App stream rejected".into()),
+                ))
+            }
+            other => {
+                return Err(SmartShareError::Protocol(format!(
+                    "Expected AppStreamReady, got {other:?}"
+                )))
+            }
+        }
+
+        let (mut send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| SmartShareError::Quic(e.to_string()))?;
+        write_json_frame(
+            &mut send,
+            &StreamPrelude::AppStream {
+                session_id: session_id.clone(),
+                role,
+            },
+        )
+        .await?;
+        Ok((session_id, send, recv))
+    }
+
+    pub async fn stop_app_stream(&self, device_id: &str, session_id: String) -> Result<()> {
+        let _ = self
+            .send_control_and_ack(device_id, ControlMessage::AppStreamStop { session_id })
+            .await?;
+        Ok(())
+    }
+
+    /// Waits for an incoming raw `AppStream` QUIC tunnel initiated by a peer for `session_id` + `role`.
+    pub async fn take_app_stream(
+        &self,
+        session_id: &str,
+        role: AppStreamRole,
+        timeout: Duration,
+    ) -> Result<(SendStream, RecvStream)> {
+        let key = (session_id.to_string(), format!("{role:?}"));
+        if let Some(pair) = self.incoming_app_streams.lock().unwrap().remove(&key) {
+            return Ok(pair);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.app_stream_waiters.lock().unwrap().insert(key.clone(), tx);
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(pair)) => Ok(pair),
+            Ok(Err(_)) => Err(SmartShareError::Protocol("App stream waiter cancelled".into())),
+            Err(_) => {
+                self.app_stream_waiters.lock().unwrap().remove(&key);
+                Err(SmartShareError::Protocol("Timed out waiting for app stream".into()))
+            }
+        }
+    }
+
+    /// Sends files and/or folders directly over QUIC with automatic resume negotiation.
+    pub async fn send_paths(&self, device_id: &str, paths: &[PathBuf]) -> Result<String> {
+        let (addr, fp) = self.resolve_paired_addr(device_id).await?;
+        let conn = connect_quic(&self.endpoint, &self.identity, addr, Some(fp)).await?;
+        self.send_paths_over_conn(&conn, paths).await
+    }
+
+    /// Sends files and/or folders directly to an arbitrary address (e.g. interactive prompt transfer).
+    pub async fn send_paths_to_addr(
+        &self,
+        addr: SocketAddr,
+        expected_fingerprint: Option<String>,
         paths: &[PathBuf],
     ) -> Result<String> {
-        let (addr, fp) = self.resolve_paired_addr(device_id).await?;
+        let conn = connect_quic(&self.endpoint, &self.identity, addr, expected_fingerprint).await?;
+        self.send_paths_over_conn(&conn, paths).await
+    }
+
+    async fn send_paths_over_conn(
+        &self,
+        conn: &quinn::Connection,
+        paths: &[PathBuf],
+    ) -> Result<String> {
         let (items, total_bytes) = collect_local_items(paths).await?;
         let transfer_id = Uuid::new_v4().to_string();
 
-        let conn = connect_quic(&self.endpoint, &self.identity, addr, Some(fp)).await?;
         let (mut ctrl_send, mut ctrl_recv) = conn
             .open_bi()
             .await
@@ -437,7 +724,6 @@ impl SmartShareNode {
             .ok_or_else(|| SmartShareError::NotPaired(device_id.to_string()))?;
         let fp = device.fingerprint.clone();
 
-        // Prefer live mDNS address over cached last_addr.
         if let Some(peer) = self
             .discovered_peers()
             .into_iter()
@@ -489,7 +775,6 @@ impl SmartShareNode {
         let peer_fp = peer_cert_fingerprint(&conn)?;
         let remote_addr = conn.remote_address();
 
-        // Keep cached address fresh for paired devices.
         {
             let mut store = self.store.write().await;
             let id_opt = store.find_by_fingerprint(&peer_fp).map(|d| d.device_id.clone());
@@ -515,9 +800,14 @@ impl SmartShareNode {
             let fp = peer_fp.clone();
             tokio::spawn(async move {
                 let res = match prelude {
-                    StreamPrelude::Control => node.handle_control_stream(fp, remote_addr, send, recv).await,
+                    StreamPrelude::Control => {
+                        node.handle_control_stream(fp, remote_addr, send, recv).await
+                    }
                     StreamPrelude::FileTransfer { header } => {
                         node.handle_file_stream(fp, header, send, recv).await
+                    }
+                    StreamPrelude::AppStream { session_id, role } => {
+                        node.handle_app_stream(fp, session_id, role, send, recv).await
                     }
                 };
                 if let Err(e) = res {
@@ -529,31 +819,79 @@ impl SmartShareNode {
         Ok(())
     }
 
+    async fn require_paired(&self, peer_fp: &str) -> Result<(String, String)> {
+        let store = self.store.read().await;
+        match store.find_by_fingerprint(peer_fp) {
+            Some(d) => Ok((d.device_id.clone(), d.name.clone())),
+            None => Err(SmartShareError::NotPaired(device_id_from_fingerprint(peer_fp))),
+        }
+    }
+
+    async fn handle_app_stream(
+        &self,
+        peer_fp: String,
+        session_id: String,
+        role: AppStreamRole,
+        send: SendStream,
+        recv: RecvStream,
+    ) -> Result<()> {
+        let _ = self.require_paired(&peer_fp).await?;
+        let key = (session_id, format!("{role:?}"));
+        if let Some(waiter) = self.app_stream_waiters.lock().unwrap().remove(&key) {
+            let _ = waiter.send((send, recv));
+        } else {
+            self.incoming_app_streams
+                .lock()
+                .unwrap()
+                .insert(key, (send, recv));
+        }
+        Ok(())
+    }
+
     async fn handle_control_stream(
         &self,
         peer_fp: String,
         remote_addr: SocketAddr,
-        mut send: quinn::SendStream,
-        mut recv: quinn::RecvStream,
+        mut send: SendStream,
+        mut recv: RecvStream,
     ) -> Result<()> {
         let msg: ControlMessage = read_json_frame(&mut recv).await?;
         match msg {
             ControlMessage::Hello { device } => {
                 debug!(peer = %device.name, "Hello received");
             }
-            ControlMessage::PairRequest { device, sas_code: incoming_sas } => {
+            ControlMessage::PairRequest {
+                device,
+                sas_code: incoming_sas,
+            } => {
                 let expected_sas = sas_code(&self.identity.fingerprint, &peer_fp);
-                let accept = *self.accept_incoming_pairs.lock().unwrap() && incoming_sas == expected_sas;
+                let peer_id = device_id_from_fingerprint(&peer_fp);
                 let _ = self.events.send(NodeEvent::PairingRequested {
                     device: device.clone(),
                     fingerprint: peer_fp.clone(),
                     sas_code: expected_sas.clone(),
                 });
+
+                let accept = if incoming_sas != expected_sas {
+                    false
+                } else if *self.accept_incoming_pairs.lock().unwrap() {
+                    true
+                } else {
+                    let (tx, rx) = oneshot::channel();
+                    self.pending_pair_approvals
+                        .lock()
+                        .unwrap()
+                        .insert(peer_id.clone(), tx);
+                    let res = tokio::time::timeout(APPROVAL_TIMEOUT, rx).await;
+                    self.pending_pair_approvals.lock().unwrap().remove(&peer_id);
+                    matches!(res, Ok(Ok(true)))
+                };
+
                 let my_info = self.device_info().await;
                 if accept {
                     let now = Utc::now();
                     let paired = PairedDevice {
-                        device_id: device_id_from_fingerprint(&peer_fp),
+                        device_id: peer_id,
                         name: device.name,
                         os: device.os,
                         fingerprint: peer_fp,
@@ -583,7 +921,9 @@ impl SmartShareNode {
                         &ControlMessage::PairResponse {
                             accepted: false,
                             device: my_info,
-                            reason: Some("Pairing not enabled on receiver (run `smartshare-cli pair` or open app)".into()),
+                            reason: Some(
+                                "Pairing rejected or timed out waiting for approval".into(),
+                            ),
                         },
                     )
                     .await?;
@@ -639,14 +979,30 @@ impl SmartShareNode {
                     auto_accepted: auto_accept,
                 });
 
-                if !auto_accept {
+                let accepted = if auto_accept {
+                    true
+                } else {
+                    let (tx, rx) = oneshot::channel();
+                    self.pending_transfer_approvals
+                        .lock()
+                        .unwrap()
+                        .insert(transfer_id.clone(), tx);
+                    let res = tokio::time::timeout(APPROVAL_TIMEOUT, rx).await;
+                    self.pending_transfer_approvals
+                        .lock()
+                        .unwrap()
+                        .remove(&transfer_id);
+                    matches!(res, Ok(Ok(true)))
+                };
+
+                if !accepted {
                     write_json_frame(
                         &mut send,
                         &ControlMessage::TransferDecision {
                             transfer_id,
                             accepted: false,
                             resume_offsets: vec![],
-                            reason: Some("Sender is not paired or auto-accept is disabled".into()),
+                            reason: Some("Transfer rejected or approval timed out".into()),
                         },
                     )
                     .await?;
@@ -672,6 +1028,7 @@ impl SmartShareNode {
                     PendingTransfer {
                         files: file_map,
                         from_device_id: from_id,
+                        from_peer_fp: peer_fp,
                     },
                 );
 
@@ -686,6 +1043,108 @@ impl SmartShareNode {
                 )
                 .await?;
             }
+            ControlMessage::HandoffUrl { url, title } => {
+                let (from_device_id, from_name) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::HandoffUrlReceived {
+                    from_device_id,
+                    from_name,
+                    url,
+                    title,
+                });
+                write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
+            }
+            ControlMessage::NotificationPush {
+                id,
+                app_name,
+                title,
+                body,
+                otp_code,
+                can_reply,
+                timestamp_ms,
+            } => {
+                let (from_device_id, from_name) = self.require_paired(&peer_fp).await?;
+                let otp_code = otp_code.or_else(|| extract_otp(&title, &body));
+                let _ = self.events.send(NodeEvent::NotificationReceived {
+                    from_device_id,
+                    from_name,
+                    id,
+                    app_name,
+                    title,
+                    body,
+                    otp_code,
+                    can_reply,
+                    timestamp_ms,
+                });
+                write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
+            }
+            ControlMessage::NotificationAction { id, action } => {
+                let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::NotificationActionReceived {
+                    from_device_id,
+                    id,
+                    action,
+                });
+                write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
+            }
+            ControlMessage::MediaControl { action } => {
+                let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::MediaControlReceived {
+                    from_device_id,
+                    action,
+                });
+                write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
+            }
+            ControlMessage::RingDevice { active } => {
+                let (from_device_id, from_name) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::RingRequested {
+                    from_device_id,
+                    from_name,
+                    active,
+                });
+                write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
+            }
+            ControlMessage::AppListRequest => {
+                let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::AppListRequested { from_device_id });
+                let apps = self.local_apps.read().await.clone();
+                write_json_frame(&mut send, &ControlMessage::AppListResponse { apps }).await?;
+            }
+            ControlMessage::AppStreamRequest {
+                session_id,
+                package_name,
+                width,
+                height,
+                dpi,
+                audio,
+            } => {
+                let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::AppStreamRequested {
+                    session_id: session_id.clone(),
+                    from_device_id,
+                    package_name,
+                    width,
+                    height,
+                    dpi,
+                    audio,
+                });
+                write_json_frame(
+                    &mut send,
+                    &ControlMessage::AppStreamReady {
+                        session_id,
+                        accepted: true,
+                        error: None,
+                    },
+                )
+                .await?;
+            }
+            ControlMessage::AppStreamStop { session_id } => {
+                let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::AppStreamStopped {
+                    session_id,
+                    from_device_id,
+                });
+                write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
+            }
             ControlMessage::Ping { nonce } => {
                 write_json_frame(&mut send, &ControlMessage::Pong { nonce }).await?;
             }
@@ -698,32 +1157,19 @@ impl SmartShareNode {
         &self,
         peer_fp: String,
         header: TransferStreamHeader,
-        mut send: quinn::SendStream,
-        mut recv: quinn::RecvStream,
+        mut send: SendStream,
+        mut recv: RecvStream,
     ) -> Result<()> {
-        let store = self.store.read().await;
-        if !store.should_auto_accept_files(&peer_fp) {
-            let _ = write_json_frame(
-                &mut send,
-                &TransferStreamAck {
-                    transfer_id: header.transfer_id,
-                    file_index: header.file_index,
-                    received_bytes: 0,
-                    ok: false,
-                    error: Some("Unauthorized sender".into()),
-                },
-            )
-            .await;
-            return Ok(());
-        }
-        let receive_dir = store.state.receive_dir.clone();
-        drop(store);
+        let receive_dir = self.store.read().await.state.receive_dir.clone();
 
         let from_id = {
             let pending = self.pending_transfers.read().await;
             let entry = pending.get(&header.transfer_id).ok_or_else(|| {
-                SmartShareError::Transfer(format!("Unknown transfer_id {}", header.transfer_id))
+                SmartShareError::Transfer(format!("Unknown or unapproved transfer_id {}", header.transfer_id))
             })?;
+            if entry.from_peer_fp != peer_fp {
+                return Err(SmartShareError::Transfer("Sender fingerprint mismatch".into()));
+            }
             let (rel, size, sha) = entry
                 .files
                 .get(&header.file_index)
@@ -787,4 +1233,21 @@ impl SmartShareNode {
         }
         Ok(())
     }
+}
+
+/// Replaces `0.0.0.0` / `::` with a routable LAN IP queried from the OS routing table (no packets sent).
+fn resolve_advertise_addr(bound: SocketAddr) -> SocketAddr {
+    if !bound.ip().is_unspecified() {
+        return bound;
+    }
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("10.255.255.254:80").is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                if !local.ip().is_unspecified() {
+                    return SocketAddr::new(local.ip(), bound.port());
+                }
+            }
+        }
+    }
+    SocketAddr::from(([127, 0, 0, 1], bound.port()))
 }

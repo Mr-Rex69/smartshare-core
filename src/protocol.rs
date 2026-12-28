@@ -4,7 +4,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::clipboard::ClipboardPayload;
 use crate::error::{Result, SmartShareError};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_CONTROL_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB (fits clipboard images)
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +23,39 @@ pub struct FileEntryMeta {
     pub size: u64,
     pub sha256: String,
     pub mime: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppEntry {
+    pub package_name: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NotificationActionKind {
+    Dismiss,
+    Reply { text: String },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaAction {
+    PlayPause,
+    Next,
+    Previous,
+    Stop,
+    VolumeUp,
+    VolumeDown,
+    Mute,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppStreamRole {
+    Video,
+    Audio,
+    Control,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +87,50 @@ pub enum ControlMessage {
         /// Per-file byte offsets the receiver already has staged (enables seamless resume).
         resume_offsets: Vec<u64>,
         reason: Option<String>,
+    },
+    HandoffUrl {
+        url: String,
+        title: Option<String>,
+    },
+    NotificationPush {
+        id: String,
+        app_name: String,
+        title: String,
+        body: String,
+        otp_code: Option<String>,
+        can_reply: bool,
+        timestamp_ms: i64,
+    },
+    NotificationAction {
+        id: String,
+        action: NotificationActionKind,
+    },
+    MediaControl {
+        action: MediaAction,
+    },
+    RingDevice {
+        active: bool,
+    },
+    AppListRequest,
+    AppListResponse {
+        apps: Vec<AppEntry>,
+    },
+    AppStreamRequest {
+        session_id: String,
+        /// Package name for per-app VirtualDisplay; `None` mirrors the whole phone screen.
+        package_name: Option<String>,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        audio: bool,
+    },
+    AppStreamReady {
+        session_id: String,
+        accepted: bool,
+        error: Option<String>,
+    },
+    AppStreamStop {
+        session_id: String,
     },
     Ping {
         nonce: u64,
@@ -127,4 +204,5 @@ where
 pub enum StreamPrelude {
     Control,
     FileTransfer { header: TransferStreamHeader },
+    AppStream { session_id: String, role: AppStreamRole },
 }
