@@ -150,6 +150,20 @@ pub enum FfiNodeEvent {
         session_id: String,
         from_device_id: String,
     },
+    LaunchScrcpyRequested {
+        session_id: String,
+        from_device_id: String,
+        args: String,
+    },
+    StopScrcpyRequested {
+        session_id: String,
+        from_device_id: String,
+    },
+    SocketTunnelRequested {
+        tunnel_id: String,
+        from_device_id: String,
+        socket_name: String,
+    },
     Error {
         message: String,
     },
@@ -309,6 +323,31 @@ fn convert_event(ev: NodeEvent) -> Option<FfiNodeEvent> {
             session_id,
             from_device_id,
         }),
+        NodeEvent::LaunchScrcpyRequested {
+            session_id,
+            from_device_id,
+            args,
+        } => Some(FfiNodeEvent::LaunchScrcpyRequested {
+            session_id,
+            from_device_id,
+            args,
+        }),
+        NodeEvent::StopScrcpyRequested {
+            session_id,
+            from_device_id,
+        } => Some(FfiNodeEvent::StopScrcpyRequested {
+            session_id,
+            from_device_id,
+        }),
+        NodeEvent::SocketTunnelRequested {
+            tunnel_id,
+            from_device_id,
+            socket_name,
+        } => Some(FfiNodeEvent::SocketTunnelRequested {
+            tunnel_id,
+            from_device_id,
+            socket_name,
+        }),
         NodeEvent::Error(message) => Some(FfiNodeEvent::Error { message }),
         NodeEvent::TransferProgress(_)
         | NodeEvent::TransferCompleted { .. }
@@ -335,6 +374,24 @@ pub struct FfiAppStream {
 
 #[uniffi::export]
 impl FfiAppStream {
+    #[uniffi::constructor]
+    pub fn accept_tunnel(
+        handle: Arc<SmartShareHandle>,
+        tunnel_id: String,
+        timeout_ms: u32,
+    ) -> Result<Arc<Self>, FfiError> {
+        let node = handle.get_node()?;
+        let (send, recv) = handle.runtime.block_on(node.take_socket_tunnel(
+            &tunnel_id,
+            Duration::from_millis(timeout_ms as u64),
+        ))?;
+        Ok(Arc::new(Self {
+            runtime: Arc::clone(&handle.runtime),
+            send: tokio::sync::Mutex::new(send),
+            recv: tokio::sync::Mutex::new(recv),
+        }))
+    }
+
     #[uniffi::constructor]
     pub fn accept_video(
         handle: Arc<SmartShareHandle>,
