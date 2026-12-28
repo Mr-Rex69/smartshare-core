@@ -117,6 +117,20 @@ pub enum NodeEvent {
         session_id: String,
         from_device_id: String,
     },
+    LaunchScrcpyRequested {
+        session_id: String,
+        from_device_id: String,
+        args: String,
+    },
+    StopScrcpyRequested {
+        session_id: String,
+        from_device_id: String,
+    },
+    SocketTunnelRequested {
+        tunnel_id: String,
+        from_device_id: String,
+        socket_name: String,
+    },
     Error(String),
 }
 
@@ -165,6 +179,9 @@ pub struct SmartShareNode {
     local_apps: Arc<RwLock<Vec<AppEntry>>>,
     incoming_app_streams: Arc<Mutex<HashMap<(String, String), (SendStream, RecvStream)>>>,
     app_stream_waiters: Arc<Mutex<HashMap<(String, String), oneshot::Sender<(SendStream, RecvStream)>>>>,
+    incoming_tunnels: Arc<Mutex<HashMap<String, (SendStream, RecvStream)>>>,
+    tunnel_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<(SendStream, RecvStream)>>>>,
+    conn_pool: Arc<RwLock<HashMap<String, quinn::Connection>>>,
     accept_incoming_pairs: Arc<Mutex<bool>>,
     local_addr: SocketAddr,
 }
@@ -224,6 +241,9 @@ impl SmartShareNode {
             local_apps: Arc::new(RwLock::new(Vec::new())),
             incoming_app_streams: Arc::new(Mutex::new(HashMap::new())),
             app_stream_waiters: Arc::new(Mutex::new(HashMap::new())),
+            incoming_tunnels: Arc::new(Mutex::new(HashMap::new())),
+            tunnel_waiters: Arc::new(Mutex::new(HashMap::new())),
+            conn_pool: Arc::new(RwLock::new(HashMap::new())),
             accept_incoming_pairs: Arc::new(Mutex::new(config.accept_incoming_pairs)),
             local_addr,
         };
@@ -320,6 +340,7 @@ impl SmartShareNode {
     }
 
     pub async fn unpair(&self, device_id: &str) -> Result<bool> {
+        self.conn_pool.write().await.remove(device_id);
         Ok(self.store.write().await.remove_paired(device_id)?.is_some())
     }
 
@@ -380,6 +401,10 @@ impl SmartShareNode {
                     sync_clipboard: true,
                 };
                 self.store.write().await.upsert_paired(paired.clone())?;
+                self.conn_pool
+                    .write()
+                    .await
+                    .insert(paired.device_id.clone(), conn.clone());
                 let _ = self.events.send(NodeEvent::Paired {
                     device: paired.clone(),
                     sas_code: sas.clone(),
@@ -399,13 +424,45 @@ impl SmartShareNode {
         }
     }
 
+    async fn get_or_connect_paired(&self, device_id: &str) -> Result<quinn::Connection> {
+        if let Some(conn) = self.conn_pool.read().await.get(device_id).cloned() {
+            if conn.close_reason().is_none() {
+                return Ok(conn);
+            }
+        }
+        let (addr, fp) = self.resolve_paired_addr(device_id).await?;
+        let conn = connect_quic(&self.endpoint, &self.identity, addr, Some(fp)).await?;
+        self.conn_pool
+            .write()
+            .await
+            .insert(device_id.to_string(), conn.clone());
+        Ok(conn)
+    }
+
     async fn send_control_and_ack(
         &self,
         device_id: &str,
         msg: ControlMessage,
     ) -> Result<ControlMessage> {
-        let (addr, fp) = self.resolve_paired_addr(device_id).await?;
-        let conn = connect_quic(&self.endpoint, &self.identity, addr, Some(fp)).await?;
+        for attempt in 0..2 {
+            let conn = self.get_or_connect_paired(device_id).await?;
+            match conn.open_bi().await {
+                Ok((mut send, mut recv)) => {
+                    if write_json_frame(&mut send, &StreamPrelude::Control).await.is_ok()
+                        && write_json_frame(&mut send, &msg).await.is_ok()
+                    {
+                        let _ = send.finish();
+                        if let Ok(ack) = read_json_frame(&mut recv).await {
+                            return Ok(ack);
+                        }
+                    }
+                }
+                Err(_) if attempt == 0 => {}
+                Err(e) => return Err(SmartShareError::Quic(e.to_string())),
+            }
+            self.conn_pool.write().await.remove(device_id);
+        }
+        let conn = self.get_or_connect_paired(device_id).await?;
         let (mut send, mut recv) = conn
             .open_bi()
             .await
@@ -514,8 +571,7 @@ impl SmartShareNode {
         role: AppStreamRole,
     ) -> Result<(String, SendStream, RecvStream)> {
         let session_id = Uuid::new_v4().to_string();
-        let (addr, fp) = self.resolve_paired_addr(device_id).await?;
-        let conn = connect_quic(&self.endpoint, &self.identity, addr, Some(fp)).await?;
+        let conn = self.get_or_connect_paired(device_id).await?;
 
         let (mut ctrl_send, mut ctrl_recv) = conn
             .open_bi()
@@ -601,10 +657,77 @@ impl SmartShareNode {
         }
     }
 
+    pub async fn launch_scrcpy(&self, device_id: &str, args: String) -> Result<String> {
+        let session_id = Uuid::new_v4().to_string();
+        let _ = self
+            .send_control_and_ack(
+                device_id,
+                ControlMessage::LaunchScrcpy {
+                    session_id: session_id.clone(),
+                    args,
+                },
+            )
+            .await?;
+        Ok(session_id)
+    }
+
+    pub async fn stop_scrcpy(&self, device_id: &str, session_id: String) -> Result<()> {
+        let _ = self
+            .send_control_and_ack(device_id, ControlMessage::StopScrcpy { session_id })
+            .await?;
+        Ok(())
+    }
+
+    /// Opens a generic bidirectional QUIC stream bound to an Android `localabstract:<socket_name>` socket.
+    pub async fn open_socket_tunnel(
+        &self,
+        device_id: &str,
+        socket_name: &str,
+    ) -> Result<(String, SendStream, RecvStream)> {
+        let tunnel_id = Uuid::new_v4().to_string();
+        let conn = self.get_or_connect_paired(device_id).await?;
+        let (mut send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| SmartShareError::Quic(e.to_string()))?;
+        write_json_frame(
+            &mut send,
+            &StreamPrelude::SocketTunnel {
+                tunnel_id: tunnel_id.clone(),
+                socket_name: socket_name.to_string(),
+            },
+        )
+        .await?;
+        Ok((tunnel_id, send, recv))
+    }
+
+    /// Waits for an incoming generic `SocketTunnel` QUIC stream identified by `tunnel_id`.
+    pub async fn take_socket_tunnel(
+        &self,
+        tunnel_id: &str,
+        timeout: Duration,
+    ) -> Result<(SendStream, RecvStream)> {
+        if let Some(pair) = self.incoming_tunnels.lock().unwrap().remove(tunnel_id) {
+            return Ok(pair);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.tunnel_waiters
+            .lock()
+            .unwrap()
+            .insert(tunnel_id.to_string(), tx);
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(pair)) => Ok(pair),
+            Ok(Err(_)) => Err(SmartShareError::Protocol("Socket tunnel waiter cancelled".into())),
+            Err(_) => {
+                self.tunnel_waiters.lock().unwrap().remove(tunnel_id);
+                Err(SmartShareError::Protocol("Timed out waiting for socket tunnel".into()))
+            }
+        }
+    }
+
     /// Sends files and/or folders directly over QUIC with automatic resume negotiation.
     pub async fn send_paths(&self, device_id: &str, paths: &[PathBuf]) -> Result<String> {
-        let (addr, fp) = self.resolve_paired_addr(device_id).await?;
-        let conn = connect_quic(&self.endpoint, &self.identity, addr, Some(fp)).await?;
+        let conn = self.get_or_connect_paired(device_id).await?;
         self.send_paths_over_conn(&conn, paths).await
     }
 
@@ -775,6 +898,7 @@ impl SmartShareNode {
         let peer_fp = peer_cert_fingerprint(&conn)?;
         let remote_addr = conn.remote_address();
 
+        let mut connected_paired_id = None;
         {
             let mut store = self.store.write().await;
             let id_opt = store.find_by_fingerprint(&peer_fp).map(|d| d.device_id.clone());
@@ -784,7 +908,11 @@ impl SmartShareNode {
                     d.last_addr = Some(remote_addr.to_string());
                 }
                 let _ = store.save();
+                connected_paired_id = Some(id);
             }
+        }
+        if let Some(id) = connected_paired_id {
+            self.conn_pool.write().await.insert(id, conn.clone());
         }
 
         loop {
@@ -808,6 +936,13 @@ impl SmartShareNode {
                     }
                     StreamPrelude::AppStream { session_id, role } => {
                         node.handle_app_stream(fp, session_id, role, send, recv).await
+                    }
+                    StreamPrelude::SocketTunnel {
+                        tunnel_id,
+                        socket_name,
+                    } => {
+                        node.handle_socket_tunnel(fp, tunnel_id, socket_name, send, recv)
+                            .await
                     }
                 };
                 if let Err(e) = res {
@@ -845,6 +980,31 @@ impl SmartShareNode {
                 .unwrap()
                 .insert(key, (send, recv));
         }
+        Ok(())
+    }
+
+    async fn handle_socket_tunnel(
+        &self,
+        peer_fp: String,
+        tunnel_id: String,
+        socket_name: String,
+        send: SendStream,
+        recv: RecvStream,
+    ) -> Result<()> {
+        let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+        if let Some(waiter) = self.tunnel_waiters.lock().unwrap().remove(&tunnel_id) {
+            let _ = waiter.send((send, recv));
+        } else {
+            self.incoming_tunnels
+                .lock()
+                .unwrap()
+                .insert(tunnel_id.clone(), (send, recv));
+        }
+        let _ = self.events.send(NodeEvent::SocketTunnelRequested {
+            tunnel_id,
+            from_device_id,
+            socket_name,
+        });
         Ok(())
     }
 
@@ -1140,6 +1300,23 @@ impl SmartShareNode {
             ControlMessage::AppStreamStop { session_id } => {
                 let (from_device_id, _) = self.require_paired(&peer_fp).await?;
                 let _ = self.events.send(NodeEvent::AppStreamStopped {
+                    session_id,
+                    from_device_id,
+                });
+                write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
+            }
+            ControlMessage::LaunchScrcpy { session_id, args } => {
+                let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::LaunchScrcpyRequested {
+                    session_id,
+                    from_device_id,
+                    args,
+                });
+                write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
+            }
+            ControlMessage::StopScrcpy { session_id } => {
+                let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::StopScrcpyRequested {
                     session_id,
                     from_device_id,
                 });
