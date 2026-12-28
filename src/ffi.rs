@@ -691,6 +691,48 @@ impl SmartShareHandle {
         Ok(())
     }
 
+    /// Takes ownership of a detached Unix socket FD and pumps it bidirectionally
+    /// against an incoming QUIC `SocketTunnel` completely inside Tokio (zero JNA allocations).
+    pub fn pump_tunnel_fd(
+        &self,
+        tunnel_id: String,
+        raw_fd: i32,
+        timeout_ms: u32,
+    ) -> Result<(), FfiError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::FromRawFd;
+            let node = self.get_node()?;
+            let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(raw_fd) };
+            std_stream
+                .set_nonblocking(true)
+                .map_err(|e| FfiError::Message { msg: e.to_string() })?;
+
+            let _guard = self.runtime.enter();
+            let mut unix = tokio::net::UnixStream::from_std(std_stream)
+                .map_err(|e| FfiError::Message { msg: e.to_string() })?;
+
+            self.runtime.spawn(async move {
+                if let Ok((mut q_send, mut q_recv)) = node
+                    .take_socket_tunnel(&tunnel_id, Duration::from_millis(timeout_ms as u64))
+                    .await
+                {
+                    let mut joined = tokio::io::join(&mut q_recv, &mut q_send);
+                    let _ = tokio::io::copy_bidirectional(&mut unix, &mut joined).await;
+                    let _ = q_send.finish();
+                }
+            });
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (tunnel_id, raw_fd, timeout_ms);
+            Err(FfiError::Message {
+                msg: "pump_tunnel_fd is only supported on Unix platforms".into(),
+            })
+        }
+    }
+
     pub fn set_local_apps(&self, apps: Vec<FfiAppEntry>) -> Result<(), FfiError> {
         let node = self.get_node()?;
         let mapped = apps
@@ -788,6 +830,58 @@ mod tests {
         assert_eq!(stream.read_chunk(16).unwrap(), b"ack");
 
         stream.finish();
+        pc.stop();
+        ph.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffi_pump_tunnel_fd_roundtrip() {
+        use std::io::{Read, Write};
+        use std::os::unix::io::IntoRawFd;
+
+        let tmp_pc = tempfile::tempdir().unwrap();
+        let tmp_ph = tempfile::tempdir().unwrap();
+
+        let pc = SmartShareHandle::start(
+            tmp_pc.path().join("cfg").to_string_lossy().into_owned(),
+            tmp_pc.path().join("rx").to_string_lossy().into_owned(),
+            Some("TestPC".into()),
+            0,
+        )
+        .unwrap();
+        let ph = SmartShareHandle::start(
+            tmp_ph.path().join("cfg").to_string_lossy().into_owned(),
+            tmp_ph.path().join("rx").to_string_lossy().into_owned(),
+            Some("TestPhone".into()),
+            0,
+        )
+        .unwrap();
+
+        ph.set_pairing_mode(true).unwrap();
+        let loopback = format!("127.0.0.1:{}", ph.get_node().unwrap().local_addr().port());
+        let uri = ph.pairing_uri(Some(loopback)).unwrap();
+        let paired_ph = pc.pair_with_uri(uri).unwrap();
+
+        let (mut app_side, rust_side) = std::os::unix::net::UnixStream::pair().unwrap();
+        let pc_node = pc.get_node().unwrap();
+        let (tid, mut pc_send, mut pc_recv) = pc
+            .runtime
+            .block_on(pc_node.open_socket_tunnel(&paired_ph.device_id, "scrcpy_fd"))
+            .unwrap();
+
+        ph.pump_tunnel_fd(tid, rust_side.into_raw_fd(), 3000)
+            .unwrap();
+
+        app_side.write_all(b"fast-video").unwrap();
+        let mut rbuf = [0u8; 10];
+        pc.runtime.block_on(pc_recv.read_exact(&mut rbuf)).unwrap();
+        assert_eq!(&rbuf, b"fast-video");
+
+        pc.runtime.block_on(pc_send.write_all(b"fast-touch")).unwrap();
+        app_side.read_exact(&mut rbuf).unwrap();
+        assert_eq!(&rbuf, b"fast-touch");
+
         pc.stop();
         ph.stop();
     }
