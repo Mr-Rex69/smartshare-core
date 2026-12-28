@@ -177,9 +177,9 @@ fn build_transport_config() -> Arc<TransportConfig> {
     cfg.receive_window((16 * 1024 * 1024u32).into());
     cfg.send_window(16 * 1024 * 1024);
     cfg.enable_segmentation_offload(true);
-    // Keep NAT/Wi-Fi router ARP & forwarding state warm so idle consumer routers don't drop peer packets.
-    cfg.keep_alive_interval(Some(Duration::from_secs(10)));
-    if let Ok(idle) = Duration::from_secs(60).try_into() {
+    // Keep NAT/Wi-Fi router ARP & forwarding state warm and evict dead peers quickly.
+    cfg.keep_alive_interval(Some(Duration::from_secs(5)));
+    if let Ok(idle) = Duration::from_secs(20).try_into() {
         cfg.max_idle_timeout(Some(idle));
     }
     Arc::new(cfg)
@@ -209,10 +209,12 @@ pub async fn connect_quic(
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_client));
     client_cfg.transport_config(build_transport_config());
 
-    let conn = endpoint
+    let connecting = endpoint
         .connect_with(client_cfg, addr, "smartshare.local")
-        .map_err(|e| SmartShareError::Quic(e.to_string()))?
+        .map_err(|e| SmartShareError::Quic(e.to_string()))?;
+    let conn = tokio::time::timeout(Duration::from_secs(5), connecting)
         .await
+        .map_err(|_| SmartShareError::Quic(format!("QUIC connect to {addr} timed out")))?
         .map_err(|e| SmartShareError::Quic(e.to_string()))?;
     Ok(conn)
 }

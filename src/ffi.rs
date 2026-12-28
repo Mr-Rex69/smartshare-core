@@ -678,6 +678,26 @@ impl SmartShareHandle {
         Ok(())
     }
 
+    pub fn send_notification_action(
+        &self,
+        device_id: String,
+        id: String,
+        dismiss: bool,
+        reply_text: Option<String>,
+    ) -> Result<(), FfiError> {
+        let node = self.get_node()?;
+        let action = if dismiss {
+            NotificationActionKind::Dismiss
+        } else {
+            NotificationActionKind::Reply {
+                text: reply_text.unwrap_or_default(),
+            }
+        };
+        self.runtime
+            .block_on(node.send_notification_action(&device_id, id, action))?;
+        Ok(())
+    }
+
     pub fn send_media_control(&self, device_id: String, action: FfiMediaAction) -> Result<(), FfiError> {
         let node = self.get_node()?;
         self.runtime

@@ -31,6 +31,7 @@ use crate::transport::{
 };
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
+const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn tunnel_priority_for_seq(seq: u64) -> i32 {
     match seq {
@@ -441,6 +442,7 @@ impl SmartShareNode {
             if conn.close_reason().is_none() {
                 return Ok(conn);
             }
+            self.conn_pool.write().await.remove(device_id);
         }
         let (addr, fp) = self.resolve_paired_addr(device_id).await?;
         let conn = connect_quic(&self.endpoint, &self.identity, addr, Some(fp)).await?;
@@ -456,33 +458,31 @@ impl SmartShareNode {
         device_id: &str,
         msg: ControlMessage,
     ) -> Result<ControlMessage> {
-        for attempt in 0..2 {
+        let mut last_err = SmartShareError::Quic("Control RPC failed".into());
+        for _attempt in 0..2 {
             let conn = self.get_or_connect_paired(device_id).await?;
-            match conn.open_bi().await {
-                Ok((mut send, mut recv)) => {
-                    if write_json_frame(&mut send, &StreamPrelude::Control).await.is_ok()
-                        && write_json_frame(&mut send, &msg).await.is_ok()
-                    {
-                        let _ = send.finish();
-                        if let Ok(ack) = read_json_frame(&mut recv).await {
-                            return Ok(ack);
-                        }
-                    }
+            let rpc = async {
+                let (mut send, mut recv) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| SmartShareError::Quic(e.to_string()))?;
+                write_json_frame(&mut send, &StreamPrelude::Control).await?;
+                write_json_frame(&mut send, &msg).await?;
+                let _ = send.finish();
+                read_json_frame(&mut recv).await
+            };
+            match tokio::time::timeout(CONTROL_RPC_TIMEOUT, rpc).await {
+                Ok(Ok(ack)) => return Ok(ack),
+                Ok(Err(e)) => {
+                    last_err = e;
                 }
-                Err(_) if attempt == 0 => {}
-                Err(e) => return Err(SmartShareError::Quic(e.to_string())),
+                Err(_) => {
+                    last_err = SmartShareError::Quic("Control RPC timed out; reconnecting".into());
+                }
             }
             self.conn_pool.write().await.remove(device_id);
         }
-        let conn = self.get_or_connect_paired(device_id).await?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| SmartShareError::Quic(e.to_string()))?;
-        write_json_frame(&mut send, &StreamPrelude::Control).await?;
-        write_json_frame(&mut send, &msg).await?;
-        let _ = send.finish();
-        read_json_frame(&mut recv).await
+        Err(last_err)
     }
 
     /// Sends a clipboard update to a paired device (text or image) and waits for delivery ack.
@@ -708,22 +708,40 @@ impl SmartShareNode {
         seq: u64,
     ) -> Result<(String, SendStream, RecvStream)> {
         let tunnel_id = Uuid::new_v4().to_string();
-        let conn = self.get_or_connect_paired(device_id).await?;
-        let (mut send, recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| SmartShareError::Quic(e.to_string()))?;
-        let _ = send.set_priority(tunnel_priority_for_seq(seq));
-        write_json_frame(
-            &mut send,
-            &StreamPrelude::SocketTunnel {
-                tunnel_id: tunnel_id.clone(),
-                socket_name: socket_name.to_string(),
-                seq,
-            },
-        )
-        .await?;
-        Ok((tunnel_id, send, recv))
+        for attempt in 0..2 {
+            let conn = self.get_or_connect_paired(device_id).await?;
+            let open_res = tokio::time::timeout(CONTROL_RPC_TIMEOUT, async {
+                let (mut send, recv) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| SmartShareError::Quic(e.to_string()))?;
+                let _ = send.set_priority(tunnel_priority_for_seq(seq));
+                write_json_frame(
+                    &mut send,
+                    &StreamPrelude::SocketTunnel {
+                        tunnel_id: tunnel_id.clone(),
+                        socket_name: socket_name.to_string(),
+                        seq,
+                    },
+                )
+                .await?;
+                Ok::<_, SmartShareError>((send, recv))
+            })
+            .await;
+            match open_res {
+                Ok(Ok((send, recv))) => return Ok((tunnel_id, send, recv)),
+                Ok(Err(e)) if attempt == 0 => {
+                    warn!("SocketTunnel open retry after error: {e}");
+                }
+                Err(_) if attempt == 0 => {
+                    warn!("SocketTunnel open timed out; reconnecting");
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(SmartShareError::Quic("SocketTunnel open timed out".into())),
+            }
+            self.conn_pool.write().await.remove(device_id);
+        }
+        Err(SmartShareError::Quic("SocketTunnel open failed".into()))
     }
 
     /// Waits for an incoming generic `SocketTunnel` QUIC stream identified by `tunnel_id`.
@@ -752,8 +770,20 @@ impl SmartShareNode {
 
     /// Sends files and/or folders directly over QUIC with automatic resume negotiation.
     pub async fn send_paths(&self, device_id: &str, paths: &[PathBuf]) -> Result<String> {
-        let conn = self.get_or_connect_paired(device_id).await?;
-        self.send_paths_over_conn(&conn, paths).await
+        let mut last_err = None;
+        for attempt in 0..2 {
+            let conn = self.get_or_connect_paired(device_id).await?;
+            match self.send_paths_over_conn(&conn, paths).await {
+                Ok(tid) => return Ok(tid),
+                Err(e) if attempt == 0 => {
+                    warn!("Transfer attempt 1 failed ({e}); reconnecting");
+                    last_err = Some(e);
+                    self.conn_pool.write().await.remove(device_id);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| SmartShareError::Quic("Transfer failed".into())))
     }
 
     /// Sends files and/or folders directly to an arbitrary address (e.g. interactive prompt transfer).
