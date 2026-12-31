@@ -17,9 +17,9 @@ use crate::identity::{
 };
 use crate::otp::extract_otp;
 use crate::protocol::{
-    read_json_frame, write_json_frame, AppEntry, AppStreamRole, CallActionKind, CallState,
-    ControlMessage, DeviceInfo, MediaAction, NotificationActionKind, RecentAppEntry, StreamPrelude,
-    TransferStreamAck, TransferStreamHeader, PROTOCOL_VERSION,
+    read_json_frame, write_json_frame, AppEntry, AppIconEntry, AppStreamRole, CallActionKind,
+    CallState, ControlMessage, DeviceInfo, MediaAction, NotificationActionKind, RecentAppEntry,
+    StreamPrelude, TransferStreamAck, TransferStreamHeader, PROTOCOL_VERSION,
 };
 use crate::store::{DeviceStore, PairedDevice};
 use crate::transfer::{
@@ -111,8 +111,21 @@ pub enum NodeEvent {
         from_name: String,
         active: bool,
     },
+    BatteryStatusReceived {
+        from_device_id: String,
+        from_name: String,
+        level: u8,
+        charging: bool,
+        timestamp_ms: i64,
+    },
     AppListRequested {
         from_device_id: String,
+    },
+    AppIconsRequested {
+        request_id: String,
+        from_device_id: String,
+        packages: Vec<String>,
+        size_px: u32,
     },
     RecentAppsRequested {
         from_device_id: String,
@@ -209,6 +222,7 @@ pub struct SmartShareNode {
     local_apps: Arc<RwLock<Vec<AppEntry>>>,
     local_recent_apps: Arc<RwLock<Vec<RecentAppEntry>>>,
     recent_apps_waiters: Arc<Mutex<Vec<oneshot::Sender<Vec<RecentAppEntry>>>>>,
+    app_icons_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<Vec<AppIconEntry>>>>>,
     incoming_app_streams: Arc<Mutex<HashMap<(String, String), (SendStream, RecvStream)>>>,
     app_stream_waiters: Arc<Mutex<HashMap<(String, String), oneshot::Sender<(SendStream, RecvStream)>>>>,
     incoming_tunnels: Arc<Mutex<HashMap<String, (SendStream, RecvStream)>>>,
@@ -275,6 +289,7 @@ impl SmartShareNode {
             local_apps: Arc::new(RwLock::new(Vec::new())),
             local_recent_apps: Arc::new(RwLock::new(Vec::new())),
             recent_apps_waiters: Arc::new(Mutex::new(Vec::new())),
+            app_icons_waiters: Arc::new(Mutex::new(HashMap::new())),
             incoming_app_streams: Arc::new(Mutex::new(HashMap::new())),
             app_stream_waiters: Arc::new(Mutex::new(HashMap::new())),
             incoming_tunnels: Arc::new(Mutex::new(HashMap::new())),
@@ -520,10 +535,26 @@ impl SmartShareNode {
         .map_err(|_| SmartShareError::Quic("Connection health check timed out".into()))?
     }
 
+    pub fn fulfill_app_icons(&self, request_id: &str, icons: Vec<AppIconEntry>) {
+        if let Some(tx) = self.app_icons_waiters.lock().unwrap().remove(request_id) {
+            let _ = tx.send(icons);
+        }
+    }
+
     async fn send_control_and_ack(
         &self,
         device_id: &str,
         msg: ControlMessage,
+    ) -> Result<ControlMessage> {
+        self.send_control_and_ack_timeout(device_id, msg, CONTROL_RPC_TIMEOUT)
+            .await
+    }
+
+    async fn send_control_and_ack_timeout(
+        &self,
+        device_id: &str,
+        msg: ControlMessage,
+        timeout: Duration,
     ) -> Result<ControlMessage> {
         let mut last_err = SmartShareError::Quic("Control RPC failed".into());
         for _attempt in 0..2 {
@@ -538,7 +569,7 @@ impl SmartShareNode {
                 let _ = send.finish();
                 read_json_frame(&mut recv).await
             };
-            match tokio::time::timeout(CONTROL_RPC_TIMEOUT, rpc).await {
+            match tokio::time::timeout(timeout, rpc).await {
                 Ok(Ok(ack)) => return Ok(ack),
                 Ok(Err(e)) => {
                     last_err = e;
@@ -625,6 +656,25 @@ impl SmartShareNode {
         Ok(())
     }
 
+    pub async fn send_battery_status(
+        &self,
+        device_id: &str,
+        level: u8,
+        charging: bool,
+    ) -> Result<()> {
+        let _ = self
+            .send_control_and_ack(
+                device_id,
+                ControlMessage::BatteryStatus {
+                    level: level.min(100),
+                    charging,
+                    timestamp_ms: Utc::now().timestamp_millis(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn request_app_list(&self, device_id: &str) -> Result<Vec<AppEntry>> {
         match self
             .send_control_and_ack(device_id, ControlMessage::AppListRequest)
@@ -633,6 +683,35 @@ impl SmartShareNode {
             ControlMessage::AppListResponse { apps } => Ok(apps),
             other => Err(SmartShareError::Protocol(format!(
                 "Expected AppListResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn request_app_icons(
+        &self,
+        device_id: &str,
+        packages: Vec<String>,
+        size_px: u32,
+    ) -> Result<Vec<AppIconEntry>> {
+        if packages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let request_id = Uuid::new_v4().to_string();
+        match self
+            .send_control_and_ack_timeout(
+                device_id,
+                ControlMessage::AppIconsRequest {
+                    request_id,
+                    packages,
+                    size_px: size_px.clamp(48, 192),
+                },
+                Duration::from_secs(8),
+            )
+            .await?
+        {
+            ControlMessage::AppIconsResponse { icons } => Ok(icons),
+            other => Err(SmartShareError::Protocol(format!(
+                "Expected AppIconsResponse, got {other:?}"
             ))),
         }
     }
@@ -1517,11 +1596,52 @@ impl SmartShareNode {
                 });
                 write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
             }
+            ControlMessage::BatteryStatus {
+                level,
+                charging,
+                timestamp_ms,
+            } => {
+                let (from_device_id, from_name) = self.require_paired(&peer_fp).await?;
+                let _ = self.events.send(NodeEvent::BatteryStatusReceived {
+                    from_device_id,
+                    from_name,
+                    level: level.min(100),
+                    charging,
+                    timestamp_ms,
+                });
+                write_json_frame(&mut send, &ControlMessage::Pong { nonce: 1 }).await?;
+            }
             ControlMessage::AppListRequest => {
                 let (from_device_id, _) = self.require_paired(&peer_fp).await?;
                 let _ = self.events.send(NodeEvent::AppListRequested { from_device_id });
                 let apps = self.local_apps.read().await.clone();
                 write_json_frame(&mut send, &ControlMessage::AppListResponse { apps }).await?;
+            }
+            ControlMessage::AppIconsRequest {
+                request_id,
+                packages,
+                size_px,
+            } => {
+                let (from_device_id, _) = self.require_paired(&peer_fp).await?;
+                let (tx, rx) = oneshot::channel();
+                self.app_icons_waiters
+                    .lock()
+                    .unwrap()
+                    .insert(request_id.clone(), tx);
+                let _ = self.events.send(NodeEvent::AppIconsRequested {
+                    request_id: request_id.clone(),
+                    from_device_id,
+                    packages: packages.into_iter().take(64).collect(),
+                    size_px: size_px.clamp(48, 192),
+                });
+                let icons = match tokio::time::timeout(Duration::from_secs(7), rx).await {
+                    Ok(Ok(list)) => list,
+                    _ => {
+                        self.app_icons_waiters.lock().unwrap().remove(&request_id);
+                        Vec::new()
+                    }
+                };
+                write_json_frame(&mut send, &ControlMessage::AppIconsResponse { icons }).await?;
             }
             ControlMessage::RecentAppsRequest => {
                 let (from_device_id, _) = self.require_paired(&peer_fp).await?;

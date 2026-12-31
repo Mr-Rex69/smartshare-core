@@ -32,6 +32,27 @@ pub struct AppEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppIconEntry {
+    pub package_name: String,
+    pub png_base64: String,
+}
+
+impl AppIconEntry {
+    /// Decodes the base64 payload and checks the PNG signature + 512 KiB size cap.
+    pub fn decoded_png_bytes(&self) -> Option<Vec<u8>> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(self.png_base64.trim())
+            .ok()?;
+        const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+        if bytes.len() < 8 || bytes.len() > 512 * 1024 || &bytes[..8] != PNG_MAGIC {
+            return None;
+        }
+        Some(bytes)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecentAppEntry {
     pub package_name: String,
     pub label: String,
@@ -137,9 +158,22 @@ pub enum ControlMessage {
     RingDevice {
         active: bool,
     },
+    BatteryStatus {
+        level: u8,
+        charging: bool,
+        timestamp_ms: i64,
+    },
     AppListRequest,
     AppListResponse {
         apps: Vec<AppEntry>,
+    },
+    AppIconsRequest {
+        request_id: String,
+        packages: Vec<String>,
+        size_px: u32,
+    },
+    AppIconsResponse {
+        icons: Vec<AppIconEntry>,
     },
     RecentAppsRequest,
     RecentAppsResponse {

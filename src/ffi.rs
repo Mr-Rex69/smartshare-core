@@ -1,8 +1,8 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quinn::{RecvStream, SendStream};
 use tokio::runtime::Runtime;
@@ -12,9 +12,10 @@ use crate::clipboard::{ClipboardContent, ClipboardPayload};
 use crate::identity::PairingUri;
 use crate::node::{NodeConfig, NodeEvent, SmartShareNode};
 use crate::protocol::{
-    AppEntry, AppStreamRole, CallActionKind, CallState, MediaAction, NotificationActionKind,
-    RecentAppEntry,
+    AppEntry, AppIconEntry, AppStreamRole, CallActionKind, CallState, MediaAction,
+    NotificationActionKind, RecentAppEntry,
 };
+use crate::transfer::TransferDirection;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
@@ -54,6 +55,12 @@ pub struct FfiAppEntry {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAppIconEntry {
+    pub package_name: String,
+    pub png_base64: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiRecentAppEntry {
     pub package_name: String,
     pub label: String,
@@ -76,6 +83,12 @@ impl From<FfiCallState> for CallState {
             FfiCallState::Ended => Self::Ended,
         }
     }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiTransferDirection {
+    Send,
+    Receive,
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -146,12 +159,25 @@ pub enum FfiNodeEvent {
         total_bytes: u64,
         auto_accepted: bool,
     },
+    TransferProgress {
+        transfer_id: String,
+        file_index: u64,
+        relative_path: String,
+        bytes_done: u64,
+        total_bytes: u64,
+        direction: FfiTransferDirection,
+    },
     FileReceived {
         transfer_id: String,
         from_device_id: String,
         relative_path: String,
         saved_path: String,
         size: u64,
+    },
+    TransferCompleted {
+        transfer_id: String,
+        file_count: u64,
+        total_bytes: u64,
     },
     HandoffUrlReceived {
         from_device_id: String,
@@ -203,6 +229,12 @@ pub enum FfiNodeEvent {
     },
     RecentAppsRequested {
         from_device_id: String,
+    },
+    AppIconsRequested {
+        request_id: String,
+        from_device_id: String,
+        packages: Vec<String>,
+        size_px: u32,
     },
     LaunchAppOnDisplayRequested {
         from_device_id: String,
@@ -401,6 +433,17 @@ fn convert_event(ev: NodeEvent) -> Option<FfiNodeEvent> {
         NodeEvent::RecentAppsRequested { from_device_id } => {
             Some(FfiNodeEvent::RecentAppsRequested { from_device_id })
         }
+        NodeEvent::AppIconsRequested {
+            request_id,
+            from_device_id,
+            packages,
+            size_px,
+        } => Some(FfiNodeEvent::AppIconsRequested {
+            request_id,
+            from_device_id,
+            packages,
+            size_px,
+        }),
         NodeEvent::LaunchAppOnDisplayRequested {
             from_device_id,
             package_name,
@@ -427,12 +470,31 @@ fn convert_event(ev: NodeEvent) -> Option<FfiNodeEvent> {
                 number,
             })
         }
+        NodeEvent::TransferProgress(p) => Some(FfiNodeEvent::TransferProgress {
+            transfer_id: p.transfer_id,
+            file_index: p.file_index as u64,
+            relative_path: p.relative_path,
+            bytes_done: p.bytes_done,
+            total_bytes: p.total_bytes,
+            direction: match p.direction {
+                TransferDirection::Send => FfiTransferDirection::Send,
+                TransferDirection::Receive => FfiTransferDirection::Receive,
+            },
+        }),
+        NodeEvent::TransferCompleted {
+            transfer_id,
+            file_count,
+            total_bytes,
+        } => Some(FfiNodeEvent::TransferCompleted {
+            transfer_id,
+            file_count: file_count as u64,
+            total_bytes,
+        }),
         NodeEvent::Error(message) => Some(FfiNodeEvent::Error { message }),
-        NodeEvent::TransferProgress(_)
-        | NodeEvent::TransferCompleted { .. }
-        | NodeEvent::NotificationReceived { .. }
+        NodeEvent::NotificationReceived { .. }
         | NodeEvent::CallEventReceived { .. }
-        | NodeEvent::AppListRequested { .. } => None,
+        | NodeEvent::AppListRequested { .. }
+        | NodeEvent::BatteryStatusReceived { .. } => None,
     }
 }
 
@@ -568,9 +630,29 @@ impl SmartShareHandle {
         let queue = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
         let queue_bg = Arc::clone(&queue);
         runtime.spawn(async move {
+            let mut last_progress: HashMap<(String, usize), Instant> = HashMap::new();
             loop {
                 match rx.recv().await {
                     Ok(ev) => {
+                        // Throttle intermediate TransferProgress updates to ~10 Hz per file.
+                        if let NodeEvent::TransferProgress(ref p) = ev {
+                            let finished = p.bytes_done >= p.total_bytes;
+                            let key = (p.transfer_id.clone(), p.file_index);
+                            let now = Instant::now();
+                            if !finished {
+                                if let Some(prev) = last_progress.get(&key) {
+                                    if now.duration_since(*prev) < Duration::from_millis(100) {
+                                        continue;
+                                    }
+                                }
+                                last_progress.insert(key, now);
+                            } else {
+                                last_progress.remove(&key);
+                            }
+                        }
+                        if let NodeEvent::TransferCompleted { ref transfer_id, .. } = ev {
+                            last_progress.retain(|(tid, _), _| tid != transfer_id);
+                        }
                         if let Some(ffi_ev) = convert_event(ev) {
                             let mut q = queue_bg.lock().unwrap();
                             if q.len() >= 256 {
@@ -791,6 +873,18 @@ impl SmartShareHandle {
         Ok(())
     }
 
+    pub fn send_battery_status(
+        &self,
+        device_id: String,
+        level: u8,
+        charging: bool,
+    ) -> Result<(), FfiError> {
+        let node = self.get_node()?;
+        self.runtime
+            .block_on(node.send_battery_status(&device_id, level, charging))?;
+        Ok(())
+    }
+
     /// Takes ownership of a detached Unix socket FD and pumps it bidirectionally
     /// against an incoming QUIC `SocketTunnel` completely inside Tokio (zero JNA allocations).
     pub fn pump_tunnel_fd(
@@ -843,6 +937,23 @@ impl SmartShareHandle {
             })
             .collect();
         self.runtime.block_on(node.set_local_apps(mapped));
+        Ok(())
+    }
+
+    pub fn fulfill_app_icons(
+        &self,
+        request_id: String,
+        icons: Vec<FfiAppIconEntry>,
+    ) -> Result<(), FfiError> {
+        let node = self.get_node()?;
+        let mapped = icons
+            .into_iter()
+            .map(|i| AppIconEntry {
+                package_name: i.package_name,
+                png_base64: i.png_base64,
+            })
+            .collect();
+        node.fulfill_app_icons(&request_id, mapped);
         Ok(())
     }
 
@@ -1015,6 +1126,91 @@ mod tests {
         pc.runtime.block_on(pc_send.write_all(b"fast-touch")).unwrap();
         app_side.read_exact(&mut rbuf).unwrap();
         assert_eq!(&rbuf, b"fast-touch");
+
+        pc.stop();
+        ph.stop();
+    }
+
+    #[test]
+    fn ffi_app_icons_roundtrip_and_png_validation() {
+        let valid_png: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let valid_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, valid_png);
+        assert_eq!(
+            AppIconEntry {
+                package_name: "org.example.app".into(),
+                png_base64: valid_b64.clone(),
+            }
+            .decoded_png_bytes()
+            .as_deref(),
+            Some(valid_png)
+        );
+        assert!(AppIconEntry {
+            package_name: "org.example.bad".into(),
+            png_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"not-a-png"),
+        }
+        .decoded_png_bytes()
+        .is_none());
+
+        let tmp_pc = tempfile::tempdir().unwrap();
+        let tmp_ph = tempfile::tempdir().unwrap();
+        let pc = SmartShareHandle::start(
+            tmp_pc.path().join("cfg").to_string_lossy().into_owned(),
+            tmp_pc.path().join("rx").to_string_lossy().into_owned(),
+            Some("TestPC".into()),
+            0,
+        )
+        .unwrap();
+        let ph = SmartShareHandle::start(
+            tmp_ph.path().join("cfg").to_string_lossy().into_owned(),
+            tmp_ph.path().join("rx").to_string_lossy().into_owned(),
+            Some("TestPhone".into()),
+            0,
+        )
+        .unwrap();
+
+        ph.set_pairing_mode(true).unwrap();
+        let loopback = format!("127.0.0.1:{}", ph.get_node().unwrap().local_addr().port());
+        let paired_ph = pc.pair_with_uri(ph.pairing_uri(Some(loopback)).unwrap()).unwrap();
+
+        let pc_node = pc.get_node().unwrap();
+        let ph_id = paired_ph.device_id.clone();
+        let req_task = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(pc_node.request_app_icons(&ph_id, vec!["org.example.app".into()], 96))
+        });
+
+        let mut fulfilled = false;
+        for _ in 0..40 {
+            for ev in ph.drain_events(100) {
+                if let FfiNodeEvent::AppIconsRequested {
+                    request_id,
+                    packages,
+                    size_px,
+                    ..
+                } = ev
+                {
+                    assert_eq!(packages, vec!["org.example.app"]);
+                    assert_eq!(size_px, 96);
+                    ph.fulfill_app_icons(
+                        request_id,
+                        vec![FfiAppIconEntry {
+                            package_name: "org.example.app".into(),
+                            png_base64: valid_b64.clone(),
+                        }],
+                    )
+                    .unwrap();
+                    fulfilled = true;
+                }
+            }
+            if fulfilled {
+                break;
+            }
+        }
+        assert!(fulfilled, "Phone should receive AppIconsRequested");
+        let icons = req_task.join().unwrap().unwrap();
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].package_name, "org.example.app");
+        assert_eq!(icons[0].decoded_png_bytes().as_deref(), Some(valid_png));
 
         pc.stop();
         ph.stop();
