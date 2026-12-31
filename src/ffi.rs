@@ -819,10 +819,12 @@ impl SmartShareHandle {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn send_notification(
         &self,
         device_id: String,
         id: String,
+        package_name: Option<String>,
         app_name: String,
         title: String,
         body: String,
@@ -832,6 +834,7 @@ impl SmartShareHandle {
         self.runtime.block_on(node.send_notification(
             &device_id,
             id,
+            package_name,
             app_name,
             title,
             body,

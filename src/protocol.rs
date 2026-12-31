@@ -141,6 +141,8 @@ pub enum ControlMessage {
     },
     NotificationPush {
         id: String,
+        #[serde(default)]
+        package_name: Option<String>,
         app_name: String,
         title: String,
         body: String,

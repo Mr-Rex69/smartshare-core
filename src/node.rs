@@ -90,6 +90,7 @@ pub enum NodeEvent {
         from_device_id: String,
         from_name: String,
         id: String,
+        package_name: Option<String>,
         app_name: String,
         title: String,
         body: String,
@@ -607,10 +608,12 @@ impl SmartShareNode {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_notification(
         &self,
         device_id: &str,
         id: String,
+        package_name: Option<String>,
         app_name: String,
         title: String,
         body: String,
@@ -619,6 +622,7 @@ impl SmartShareNode {
         let otp_code = extract_otp(&title, &body);
         let msg = ControlMessage::NotificationPush {
             id,
+            package_name,
             app_name,
             title,
             body,
@@ -1548,6 +1552,7 @@ impl SmartShareNode {
             }
             ControlMessage::NotificationPush {
                 id,
+                package_name,
                 app_name,
                 title,
                 body,
@@ -1561,6 +1566,7 @@ impl SmartShareNode {
                     from_device_id,
                     from_name,
                     id,
+                    package_name,
                     app_name,
                     title,
                     body,

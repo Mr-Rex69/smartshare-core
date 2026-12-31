@@ -168,6 +168,7 @@ async fn handoff_otp_media_apps_and_raw_tunnel_work_end_to_end() {
         .send_notification(
             &paired_pc.device_id,
             "notif-1".into(),
+            Some("com.google.android.apps.messaging".into()),
             "Messages".into(),
             "Bank Alert".into(),
             "Your 2FA code is 619204.".into(),
@@ -199,8 +200,16 @@ async fn handoff_otp_media_apps_and_raw_tunnel_work_end_to_end() {
     while tokio::time::Instant::now() < deadline && !(saw_otp && saw_handoff && saw_media) {
         if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), pc_events.recv()).await {
             match ev {
-                NodeEvent::NotificationReceived { otp_code, .. } => {
+                NodeEvent::NotificationReceived {
+                    otp_code,
+                    package_name,
+                    ..
+                } => {
                     assert_eq!(otp_code.as_deref(), Some("619204"));
+                    assert_eq!(
+                        package_name.as_deref(),
+                        Some("com.google.android.apps.messaging")
+                    );
                     saw_otp = true;
                 }
                 NodeEvent::HandoffUrlReceived { url, .. } => {
