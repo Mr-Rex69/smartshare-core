@@ -536,6 +536,70 @@ impl SmartShareNode {
         .map_err(|_| SmartShareError::Quic("Connection health check timed out".into()))?
     }
 
+    /// Probes whether a paired device is currently reachable over QUIC within `timeout`.
+    /// Checks a pooled connection first, then falls back to candidate addresses without retries.
+    pub async fn ping_paired(&self, device_id: &str, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let cached = self.conn_pool.read().await.get(device_id).cloned();
+        if let Some(conn) = cached {
+            if conn.close_reason().is_none() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !remaining.is_zero() && self.ping_conn(&conn, remaining).await.is_ok() {
+                    return Ok(());
+                }
+            }
+            self.conn_pool.write().await.remove(device_id);
+        }
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(SmartShareError::Quic("Reachability probe timed out".into()));
+        }
+
+        let (addrs, fp) = self.resolve_paired_addrs(device_id).await?;
+        let per_addr_cap = if addrs.len() > 1 {
+            Duration::from_millis((timeout.as_millis() as u64 / addrs.len() as u64).max(350))
+        } else {
+            remaining
+        };
+
+        let mut last_err =
+            SmartShareError::NotFound(format!("No reachable address for {device_id}"));
+        for addr in addrs {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let budget = left.min(per_addr_cap);
+            match connect_quic_with_timeout(
+                &self.endpoint,
+                &self.identity,
+                addr,
+                Some(fp.clone()),
+                budget,
+            )
+            .await
+            {
+                Ok(conn) => {
+                    let ping_left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if !ping_left.is_zero() && self.ping_conn(&conn, ping_left).await.is_ok() {
+                        self.conn_pool
+                            .write()
+                            .await
+                            .insert(device_id.to_string(), conn);
+                        return Ok(());
+                    }
+                    last_err = SmartShareError::Quic(format!("Ping to {addr} timed out"));
+                }
+                Err(e) => {
+                    debug!(%addr, "Reachability probe connect failed: {e}");
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     pub fn fulfill_app_icons(&self, request_id: &str, icons: Vec<AppIconEntry>) {
         if let Some(tx) = self.app_icons_waiters.lock().unwrap().remove(request_id) {
             let _ = tx.send(icons);

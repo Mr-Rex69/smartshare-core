@@ -246,6 +246,9 @@ pub enum FfiNodeEvent {
         action: FfiCallActionKind,
         number: Option<String>,
     },
+    AppListRequested {
+        from_device_id: String,
+    },
     Error {
         message: String,
     },
@@ -490,10 +493,12 @@ fn convert_event(ev: NodeEvent) -> Option<FfiNodeEvent> {
             file_count: file_count as u64,
             total_bytes,
         }),
+        NodeEvent::AppListRequested { from_device_id } => {
+            Some(FfiNodeEvent::AppListRequested { from_device_id })
+        }
         NodeEvent::Error(message) => Some(FfiNodeEvent::Error { message }),
         NodeEvent::NotificationReceived { .. }
         | NodeEvent::CallEventReceived { .. }
-        | NodeEvent::AppListRequested { .. }
         | NodeEvent::BatteryStatusReceived { .. } => None,
     }
 }
