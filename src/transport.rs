@@ -288,16 +288,16 @@ mod tests {
 
     #[test]
     fn addr_priority_prefers_lan_over_docker_bridges() {
-        let local = Some(Ipv4Addr::new(192, 168, 1, 86));
+        let local = Some(Ipv4Addr::new(192, 168, 10, 50));
         let mut ips: Vec<IpAddr> = vec![
             "fe80::1".parse().unwrap(),
             "172.17.0.1".parse().unwrap(),
             "172.18.0.1".parse().unwrap(),
-            "192.168.1.244".parse().unwrap(),
+            "192.168.10.20".parse().unwrap(),
         ];
         ips.retain(is_routable_lan_ip);
         ips.sort_by_key(|ip| addr_priority(ip, local));
-        assert_eq!(ips[0], "192.168.1.244".parse::<IpAddr>().unwrap());
+        assert_eq!(ips[0], "192.168.10.20".parse::<IpAddr>().unwrap());
         assert!(!ips.contains(&"fe80::1".parse::<IpAddr>().unwrap()));
     }
 }

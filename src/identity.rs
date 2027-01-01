@@ -419,10 +419,10 @@ mod tests {
     fn pairing_uri_roundtrip() {
         let uri = PairingUri {
             device_id: "0123456789abcdef".into(),
-            name: "Adox Pond".into(),
+            name: "My Laptop".into(),
             os: "linux".into(),
             fingerprint: "deadbeef".repeat(8),
-            addr: "192.168.1.42:49200".parse().unwrap(),
+            addr: "192.168.10.42:49200".parse().unwrap(),
         };
         let parsed = PairingUri::parse(&uri.encode()).unwrap();
         assert_eq!(parsed, uri);

@@ -199,12 +199,12 @@ mod tests {
             version: 0,
             visible: true,
             device_type: QuickShareDeviceType::Laptop,
-            device_name: "Adox Pond".into(),
+            device_name: "My Laptop".into(),
             endpoint_id: *b"SMRT",
         };
         let encoded = info.encode_base64().unwrap();
         let decoded = QuickShareEndpointInfo::decode_base64(&encoded).unwrap();
-        assert_eq!(decoded.device_name, "Adox Pond");
+        assert_eq!(decoded.device_name, "My Laptop");
         assert_eq!(decoded.device_type, QuickShareDeviceType::Laptop);
         assert!(decoded.visible);
 
